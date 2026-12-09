@@ -50,6 +50,8 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 const LIVE_US: u64 = 100_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
+/// Least time between two logs of the same-tick counters.
+const TICK_LOG_US: u64 = 5_000_000;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
@@ -65,8 +67,8 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// The last hand-out, for the second camera.
+static BLEND_LATCH: Mutex<Latch> = Mutex::new(Latch::new());
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -76,6 +78,25 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
         Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
     }
 }
+
+/// `LARP_MOUSE_TICK_LATCH=1|on|true|yes`.
+fn parse_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// Match the second look camera by the title's engine tick rather than only
+/// by [`BLEND_US`] (`LARP_MOUSE_TICK_LATCH=1`; off by default). Set either
+/// way, the same-tick counters are logged for an A/B; unset, they are not.
+static TICK_LATCH: LazyLock<Option<bool>> = LazyLock::new(|| {
+    std::env::var("LARP_MOUSE_TICK_LATCH")
+        .ok()
+        .map(|v| parse_on(Some(&v)))
+});
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
 /// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
@@ -169,22 +190,143 @@ pub fn camera_live() -> bool {
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// The last hand-out, and counters of second cameras that missed it.
+struct Latch {
+    block: usize,
+    us: u64,
+    /// The title's engine clock (ms) at the hand-out (0: unknown).
+    engine_ms: u32,
+    dx: i32,
+    dy: i32,
+    /// A second camera already got this hand-out.
+    shared: bool,
+    /// Second cameras in the hand-out's engine tick that took fresh motion
+    /// (`split`) and found none (`empty`), and second cameras given the hand-out.
+    split: u64,
+    empty: u64,
+    shares: u64,
+    logged_us: u64,
+}
+
+impl Latch {
+    const fn new() -> Self {
+        Self {
+            block: 0,
+            us: 0,
+            engine_ms: 0,
+            dx: 0,
+            dy: 0,
+            shared: false,
+            split: 0,
+            empty: 0,
+            shares: 0,
+            logged_us: 0,
+        }
+    }
+
+    /// Whether `block`, asking at `now` with the engine clock at `engine_ms`,
+    /// is the second camera of the last hand-out's frame. With `tick`, the
+    /// same nonzero engine tick within [`LIVE_US`] also counts, once per
+    /// hand-out, so a frozen engine clock never repeats motion.
+    fn same_frame(&self, block: usize, now: u64, engine_ms: u32, tick: bool) -> bool {
+        if block == self.block || self.block == 0 {
+            return false;
+        }
+        let age = now.saturating_sub(self.us);
+        if !tick {
+            return age < BLEND_US;
+        }
+        !self.shared
+            && age < LIVE_US
+            && (age < BLEND_US || (engine_ms != 0 && engine_ms == self.engine_ms))
+    }
+
+    /// The motion for `block`: the last hand-out again for the second camera
+    /// of its frame, else `take()` (the gathered counts), dropped when the
+    /// camera was last asked for ([`LIVE_US`]) too long ago.
+    fn hand_out(
+        &mut self,
+        block: usize,
+        now: u64,
+        last_look_us: u64,
+        engine_ms: u32,
+        tick: bool,
+        take: impl FnOnce() -> (i32, i32),
+    ) -> (i32, i32) {
+        if self.same_frame(block, now, engine_ms, tick) {
+            self.shared = true;
+            self.shares += 1;
+            return (self.dx, self.dy);
+        }
+        let (dx, dy) = take();
+        let (dx, dy) = if last_look_us == 0 || now.saturating_sub(last_look_us) >= LIVE_US {
+            (0, 0)
+        } else {
+            (dx, dy)
+        };
+        if block != self.block
+            && self.block != 0
+            && engine_ms != 0
+            && engine_ms == self.engine_ms
+            && now.saturating_sub(self.us) < LIVE_US
+            && (self.dx, self.dy) != (0, 0)
+        {
+            self.split += 1;
+            if (dx, dy) == (0, 0) {
+                self.empty += 1;
+            }
+        }
+        *self = Self {
+            block,
+            us: now,
+            engine_ms,
+            dx,
+            dy,
+            shared: false,
+            ..*self
+        };
+        (dx, dy)
+    }
+
+    /// The counters, at most every [`TICK_LOG_US`] and only when one moved.
+    fn counters_due(&mut self, now: u64) -> Option<(u64, u64, u64)> {
+        if now.saturating_sub(self.logged_us) < TICK_LOG_US || (self.split == 0 && self.shares == 0)
+        {
+            return None;
+        }
+        self.logged_us = now;
+        let out = (self.split, self.empty, self.shares);
+        (self.split, self.empty, self.shares) = (0, 0, 0);
+        Some(out)
+    }
+}
+
+/// The motion since the last hand-out; repeated for the second camera of the
+/// same frame ([`Latch::same_frame`]). Motion gathered while the camera was
+/// not asked for (menus, the map) is dropped, so the view does not jump afterwards.
+fn take_motion(block: usize, engine_ms: u32) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    let tick = *TICK_LATCH == Some(true);
+    let out = latch.hand_out(block, now, last, engine_ms, tick, || {
+        (
+            CAM_DX.swap(0, Ordering::AcqRel),
+            CAM_DY.swap(0, Ordering::AcqRel),
+        )
+    });
+    let due = latch.counters_due(now).filter(|_| TICK_LATCH.is_some());
+    drop(latch);
+    if let Some((split, empty, shares)) = due {
+        tracing::info!(
+            tick_latch = tick,
+            split,
+            empty,
+            shares,
+            "mouse camera: second cameras in the same engine tick (split: took fresh motion, empty: found none; shares: given the first's)"
+        );
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    out
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -214,16 +356,18 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: `BASE` is set only for the known build; `ENGINE_TIME_MS` lies in its `.data`.
+    let now_ms = unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() };
+    let (dx, dy) = take_motion(block as usize, now_ms);
     if dx == 0 && dy == 0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        // filled `+0x00..+0x38`.
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
@@ -240,7 +384,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
@@ -374,7 +517,169 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{BLEND_US, LIVE_US, Latch, parse_direct_camera, parse_on};
+
+    const A: usize = 0x1000;
+    const B: usize = 0x2000;
+
+    /// Hands out from a fake accumulator `acc` (drained on a take).
+    fn ask(
+        l: &mut Latch,
+        acc: &mut (i32, i32),
+        block: usize,
+        now: u64,
+        last: u64,
+        ms: u32,
+        tick: bool,
+    ) -> (i32, i32) {
+        l.hand_out(block, now, last, ms, tick, || std::mem::take(acc))
+    }
+
+    #[test]
+    fn tick_latch_is_opt_in() {
+        assert!(!parse_on(None));
+        assert!(!parse_on(Some("")));
+        assert!(!parse_on(Some("0")));
+        assert!(!parse_on(Some("off")));
+        assert!(parse_on(Some("1")));
+        assert!(parse_on(Some(" On ")));
+        assert!(parse_on(Some("true")));
+    }
+
+    #[test]
+    fn wall_clock_window_shares_only_within_blend_us() {
+        for tick in [false, true] {
+            let mut l = Latch::new();
+            let mut acc = (30, -4);
+            assert_eq!(ask(&mut l, &mut acc, A, 1_000, 900, 0, tick), (30, -4));
+            acc = (2, 0);
+            // B within BLEND_US gets A's motion, and the accumulator stays.
+            assert_eq!(
+                ask(&mut l, &mut acc, B, 1_000 + BLEND_US - 1, 1_000, 0, tick),
+                (30, -4)
+            );
+            assert_eq!(acc, (2, 0));
+        }
+    }
+
+    #[test]
+    fn late_second_camera_in_same_tick() {
+        // Off: B asks 5 ms after A in the same engine tick and gets an empty accumulator.
+        let mut l = Latch::new();
+        let mut acc = (40, 8);
+        assert_eq!(
+            ask(&mut l, &mut acc, A, 100_000, 60_000, 777, false),
+            (40, 8)
+        );
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 105_000, 100_000, 777, false),
+            (0, 0)
+        );
+        assert_eq!((l.split, l.empty, l.shares), (1, 1, 0));
+
+        // On: the same B gets A's motion.
+        let mut l = Latch::new();
+        let mut acc = (40, 8);
+        assert_eq!(
+            ask(&mut l, &mut acc, A, 100_000, 60_000, 777, true),
+            (40, 8)
+        );
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 105_000, 100_000, 777, true),
+            (40, 8)
+        );
+        assert_eq!((l.split, l.empty, l.shares), (0, 0, 1));
+        // The next frame's A takes fresh motion.
+        acc = (5, 1);
+        assert_eq!(
+            ask(&mut l, &mut acc, A, 140_000, 105_000, 817, true),
+            (5, 1)
+        );
+    }
+
+    #[test]
+    fn next_tick_takes_fresh_motion() {
+        let mut l = Latch::new();
+        let mut acc = (12, 0);
+        assert_eq!(
+            ask(&mut l, &mut acc, A, 100_000, 60_000, 777, true),
+            (12, 0)
+        );
+        acc = (3, 0);
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 140_000, 100_000, 817, true),
+            (3, 0)
+        );
+        assert_eq!((l.split, l.shares), (0, 0));
+    }
+
+    #[test]
+    fn zero_engine_clock_falls_back_to_wall_clock() {
+        let mut l = Latch::new();
+        let mut acc = (12, 0);
+        assert_eq!(ask(&mut l, &mut acc, A, 100_000, 60_000, 0, true), (12, 0));
+        acc = (3, 0);
+        assert_eq!(ask(&mut l, &mut acc, B, 105_000, 100_000, 0, true), (3, 0));
+    }
+
+    #[test]
+    fn frozen_engine_clock_never_repeats_motion() {
+        let mut l = Latch::new();
+        let mut acc = (20, 0);
+        assert_eq!(
+            ask(&mut l, &mut acc, A, 100_000, 60_000, 500, true),
+            (20, 0)
+        );
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 110_000, 100_000, 500, true),
+            (20, 0)
+        );
+        // B again in the same (frozen) tick: a take, not a second share.
+        acc = (7, 0);
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 120_000, 110_000, 500, true),
+            (7, 0)
+        );
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 130_000, 120_000, 500, true),
+            (0, 0)
+        );
+        // A pairing older than LIVE_US is never shared.
+        let mut l = Latch::new();
+        let mut acc = (20, 0);
+        ask(&mut l, &mut acc, A, 100_000, 60_000, 500, true);
+        acc = (4, 0);
+        assert_eq!(
+            ask(&mut l, &mut acc, B, 100_000 + LIVE_US, 150_000, 500, true),
+            (4, 0)
+        );
+    }
+
+    #[test]
+    fn motion_after_a_long_gap_is_dropped() {
+        let mut l = Latch::new();
+        let mut acc = (50, 50);
+        assert_eq!(
+            ask(&mut l, &mut acc, A, 500_000, 500_000 - LIVE_US, 1, true),
+            (0, 0)
+        );
+        assert_eq!(acc, (0, 0));
+    }
+
+    #[test]
+    fn counters_log_at_most_every_few_seconds() {
+        let mut l = Latch {
+            split: 3,
+            empty: 2,
+            shares: 1,
+            ..Latch::new()
+        };
+        assert_eq!(l.counters_due(1_000), None);
+        assert_eq!(l.counters_due(super::TICK_LOG_US), Some((3, 2, 1)));
+        assert_eq!((l.split, l.empty, l.shares), (0, 0, 0));
+        l.split = 1;
+        assert_eq!(l.counters_due(super::TICK_LOG_US + 1), None);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

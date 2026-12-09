@@ -1172,10 +1172,18 @@ fn show_controls(s: &State) {
     let effect_text = if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
-        )
+        if crate::controls::installed() {
+            // The native controls are in: their keys and key-cap prompts are controls.native.ini's.
+            format!(
+                "Default: {}. Updates controls.ini, which LARP_CONTROLS=native does not use: its keys and keycap prompts come from controls.native.ini.",
+                mouse::CONTROLS[i].default_text
+            )
+        } else {
+            format!(
+                "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
+                mouse::CONTROLS[i].default_text
+            )
+        }
     } else {
         "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
             .to_owned()

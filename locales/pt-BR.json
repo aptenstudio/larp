@@ -27,6 +27,7 @@
         "look.console.next": "Aplicado na próxima inicialização.",
         "look.controls.mnk": "Teclado e mouse",
         "look.controls.pad": "Controle",
+        "look.controls.native": "Teclado e mouse (nativo)",
         "look.corner.bottom_left": "Inferior esquerdo",
         "look.corner.bottom_right": "Inferior direito",
         "look.corner.top_left": "Superior esquerdo",

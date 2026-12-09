@@ -31,6 +31,7 @@
         "look.console.next": "下次启动时生效。",
         "look.controls.mnk": "键盘和鼠标",
         "look.controls.pad": "手柄",
+        "look.controls.native": "键盘和鼠标（原生）",
         "look.corner.bottom_left": "左下",
         "look.corner.bottom_right": "右下",
         "look.corner.top_left": "左上",

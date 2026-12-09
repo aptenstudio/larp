@@ -25,6 +25,7 @@
     "look.console.next": "Применяется при следующем запуске.",
     "look.controls.mnk": "Клавиатура и мышь",
     "look.controls.pad": "Геймпад",
+    "look.controls.native": "Клавиатура и мышь (нативно)",
     "look.corner.bottom_left": "Снизу слева",
     "look.corner.bottom_right": "Снизу справа",
     "look.corner.top_left": "Сверху слева",

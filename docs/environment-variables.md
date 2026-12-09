@@ -36,7 +36,7 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS` | `auto`, `mnk`, `pad`, `native` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used; `native` (early) has keys drive the title's own control actions per player state from `controls.native.ini` (its `[native]` keys bound into the title's own input, `pad:` targets added to a controller's, `weapon:` slots equipped on foot), with the direct mouse camera always on, the mouse given to one of the camera, the weapon wheel, a minigame, the map or a menu at a time, and capture and larp's hotkeys as in `mnk`; on known builds only, otherwise it works as `mnk`. |
 | `LARP_SDL_PATH` | Folder containing `SDL3.dll` | Folder containing `larp.exe` | Sets where the optional SDL controller backend looks for its DLL. See the [controller guide](controls-and-input.md) for SDL and native DualSense support. |
 | `LARP_CONTROLS_INI` | `<path>` | unset (searched) | Explicit `controls.ini` to load (surrounding spaces and quotes are dropped). Unset, it is searched at the Larp root and in `data\7952987A\`, beside `larp.exe`, in the working directory, then in the folder of the title's `settings.ini`. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |

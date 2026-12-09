@@ -1,6 +1,10 @@
 //! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0, TrustNo1,
 //! git.gtahub.st/trustno1/Darner, release v2026.12.04.01) for the native mouse camera
-//! (`larp_hle::mousehook`). Unchanged but for this note.
+//! (`larp_hle::mousehook`). Unchanged but for this note and larp's own
+//! additions below the Darner code: [`redirect_branch`] (a `call` or tail
+//! `jmp` whose routine also sees rsi, rdi, r12 and xmm0-5, [`FullRegs`]),
+//! [`full_thunk_to`] (the same thunk for a pointer the title calls through)
+//! and [`after_stub_rax`] (an after routine that may change `rax`).
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
@@ -221,6 +225,153 @@ pub fn after_stub(after: After) -> Result<usize> {
     Ok(stub)
 }
 
+// --- larp's additions -------------------------------------------------------
+
+/// The registers a [`redirect_branch`] routine sees, lowest address first:
+/// xmm0-5 (each 16 bytes, written back when the routine returns, so an
+/// argument passed in one can be changed), the caller's rsi, rdi and r12
+/// (read only by contract: they belong to the caller), then [`Regs`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FullRegs {
+    pub xmm: [[u32; 4]; 6],
+    pub r12: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub regs: Regs,
+}
+
+const _: () = assert!(size_of::<FullRegs>() == 0x60 + 3 * 8 + size_of::<Regs>());
+
+impl FullRegs {
+    /// The low float of xmm `n` (a float argument in that register).
+    pub fn float(&self, n: usize) -> f32 {
+        f32::from_bits(self.xmm[n][0])
+    }
+
+    /// Sets the low float of xmm `n`.
+    pub fn set_float(&mut self, n: usize, value: f32) {
+        self.xmm[n][0] = value.to_bits();
+    }
+}
+
+/// Called before the hooked branch's target, with [`FullRegs`].
+pub type BeforeFull = unsafe extern "C" fn(*mut FullRegs);
+/// Called when a function whose return an [`after_stub_rax`] took returns:
+/// its `rax` (writable: the caller gets what is there), and the slot to
+/// write the real return address into.
+pub type AfterRax = unsafe extern "C" fn(*mut u64, *mut u64);
+
+/// A rel32 branch in the title's code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Branch {
+    /// `call rel32` (E8).
+    Call,
+    /// `jmp rel32` (E9): a tail call, whose target returns to the caller's caller.
+    Jump,
+}
+
+impl Branch {
+    fn opcode(self) -> u8 {
+        match self {
+            Branch::Call => 0xE8,
+            Branch::Jump => 0xE9,
+        }
+    }
+}
+
+/// Whether `code` (5 bytes at address `site`) is a `kind` branch to `target`.
+pub fn is_branch_to(kind: Branch, code: &[u8], site: usize, target: usize) -> bool {
+    code.len() >= 5
+        && code[0] == kind.opcode()
+        && (site as i64 + 5 + i64::from(i32::from_le_bytes([code[1], code[2], code[3], code[4]]))) as usize == target
+}
+
+/// The full thunk: saves the volatile registers, the flags, rsi, rdi, r12
+/// and xmm0-5, calls `before` with them ([`FullRegs`]), restores them (xmm
+/// and the volatile registers as the routine left them) and jumps to
+/// `resume`. Eleven pushes keep the stack as aligned as at entry; the
+/// 0x80 below them hold the shadow space and the xmm slots. Position
+/// independent.
+fn full_thunk(before: usize, resume: usize) -> Vec<u8> {
+    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+    c.extend([0x56, 0x57, 0x41, 0x54]); // push rsi; push rdi; push r12
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
+    }
+    c.extend([0x48, 0x8D, 0x4C, 0x24, 0x20]); // lea rcx, [rsp+0x20]: the saved registers
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x80, 0, 0, 0]); // add rsp, 0x80
+    c.extend([0x41, 0x5C, 0x5F, 0x5E]); // pop r12; pop rdi; pop rsi
+    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
+/// Redirects the `kind` branch to `target` at `site` to a thunk that runs
+/// `before` with [`FullRegs`], then goes on to `target`. Refuses (and
+/// changes nothing) unless the 5 bytes there are that branch.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet.
+pub unsafe fn redirect_branch(kind: Branch, site: usize, target: usize, before: BeforeFull) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_branch_to(kind, found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a {kind:?} to {target:#x}");
+    }
+    let thunk = place(site, &full_thunk(before as usize, target))?;
+    let mut branch = vec![kind.opcode()];
+    branch.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &branch) }
+}
+
+/// A [`redirect_branch`] thunk on its own, for code the title reaches
+/// through a pointer (a vtable slot) rather than a branch: it runs `before`
+/// with [`FullRegs`], then jumps to `resume` with every register, the flags
+/// and the stack as the caller left them, so any number of arguments pass
+/// through. The caller writes its address where the pointer was (and checks
+/// what it replaces); placed near `near_to`.
+pub fn full_thunk_to(near_to: usize, before: BeforeFull, resume: usize) -> Result<usize> {
+    place(near_to, &full_thunk(before as usize, resume))
+}
+
+/// [`after_code`] whose routine gets a pointer to the saved `rax` instead
+/// of its value, so it can change what the function returns.
+fn after_rax_code(after: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x30]; // sub rsp,8; push rax; sub rsp,0x30
+    c.extend([0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20]); // movdqu [rsp+0x20], xmm0
+    c.extend([0x48, 0x8D, 0x4C, 0x24, 0x30, 0x48, 0x8D, 0x54, 0x24, 0x38]); // lea rcx, [rsp+0x30]; lea rdx, [rsp+0x38]
+    c.extend([0x48, 0xB8]);
+    c.extend((after as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20]); // movdqu xmm0, [rsp+0x20]
+    c.extend([0x48, 0x83, 0xC4, 0x30, 0x58, 0xC3]); // add rsp,0x30; pop rax; ret
+    c
+}
+
+/// The address of a stub that calls `after` with a writable `rax` (see
+/// [`AfterRax`]); one per routine, made once.
+pub fn after_stub_rax(after: AfterRax) -> Result<usize> {
+    static MADE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = made.iter().find(|m| m.0 == after as usize) {
+        return Ok(stub);
+    }
+    // Anywhere does: the stub is reached by a return, not a rel32.
+    let stub = place(after as usize, &after_rax_code(after as usize))?;
+    made.push((after as usize, stub));
+    Ok(stub)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,5 +491,137 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    static FULL_SEEN: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+    static RAX_STUB: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn floats(a: f32, b: f32) -> f32 {
+        a * 10.0 + b
+    }
+
+    unsafe extern "C" fn see_callee_saved(regs: *mut FullRegs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &mut *regs };
+        FULL_SEEN.lock().unwrap().push((r.rdi, r.rsi, r.regs.rcx));
+    }
+
+    unsafe extern "C" fn second_float_is_seven(regs: *mut FullRegs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &mut *regs };
+        assert_eq!(r.float(0), 1.0);
+        r.set_float(1, 7.0);
+    }
+
+    thread_local! {
+        static RAX_RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn take_return_full(regs: *mut FullRegs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &mut *regs };
+        RAX_RETURNS.with(|s| s.borrow_mut().push(r.regs.ret));
+        r.regs.ret = RAX_STUB.load(Ordering::Relaxed) as u64;
+    }
+
+    unsafe extern "C" fn returned_plus_one(rax: *mut u64, slot: *mut u64) {
+        let ret = RAX_RETURNS.with(|s| s.borrow_mut().pop()).expect("a taken return");
+        // SAFETY: the stub's saved rax and return slot.
+        unsafe {
+            *slot = ret;
+            *rax += 1;
+        }
+    }
+
+    /// Our executable code near `to` with `code`, and `call/jmp to` written at `at`.
+    fn probe(to: usize, mut code: Vec<u8>, at: usize) -> usize {
+        let page = crate::tls::near(to, 0).unwrap() as usize;
+        let rel = rel32(page + at + 5, to).unwrap();
+        code[at + 1..at + 5].copy_from_slice(&rel);
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        page
+    }
+
+    #[test]
+    fn a_full_redirect_sees_the_callers_rsi_and_rdi_and_can_change_a_float_argument() {
+        let t = target as *const () as usize;
+        // push rsi; push rdi; mov rdi, rcx; mov rsi, rdx; sub rsp,0x28; call target;
+        // add rsp,0x28; pop rdi; pop rsi; ret
+        let code = vec![
+            0x56, 0x57, 0x48, 0x89, 0xCF, 0x48, 0x89, 0xD6, 0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83,
+            0xC4, 0x28, 0x5F, 0x5E, 0xC3,
+        ];
+        let page = probe(t, code, 12);
+        // SAFETY: our page, not running.
+        assert!(unsafe { redirect_branch(Branch::Jump, page + 12, t, see_callee_saved) }.is_err());
+        // SAFETY: our page, not running.
+        unsafe { redirect_branch(Branch::Call, page + 12, t, see_callee_saved) }.unwrap();
+        // SAFETY: our executable page with that four-argument Win64 routine.
+        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+        FULL_SEEN.lock().unwrap().clear();
+        assert_eq!(f(1, 2, 3, 4), 1234);
+        assert_eq!(FULL_SEEN.lock().unwrap().clone(), [(1, 2, 1)]);
+
+        let fl = floats as *const () as usize;
+        // sub rsp,0x28; call floats; add rsp,0x28; ret
+        let code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        let page = probe(fl, code, 4);
+        // SAFETY: our page, not running.
+        unsafe { redirect_branch(Branch::Call, page + 4, fl, second_float_is_seven) }.unwrap();
+        // SAFETY: our executable page with that two-float Win64 routine.
+        let g: extern "C" fn(f32, f32) -> f32 = unsafe { std::mem::transmute(page) };
+        assert_eq!(g(1.0, 2.0), 17.0);
+    }
+
+    static POINTER_SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    extern "C" fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+        a * 100_000 + b * 10_000 + c * 1000 + d * 100 + e * 10 + f
+    }
+
+    unsafe extern "C" fn see_this(regs: *mut FullRegs) {
+        // SAFETY: the thunk's saved registers.
+        let r = unsafe { &*regs };
+        POINTER_SEEN.lock().unwrap().push(r.regs.rcx);
+    }
+
+    #[test]
+    fn a_pointer_thunk_sees_the_first_argument_and_passes_stack_arguments_on() {
+        let t = six as *const () as usize;
+        let thunk = full_thunk_to(t, see_this, t).unwrap();
+        // A two-slot "vtable" whose second slot points at the thunk.
+        let slots = [0usize, thunk];
+        // SAFETY: the thunk jumps on to `six`, a six-argument Win64 routine.
+        let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(slots[1]) };
+        POINTER_SEEN.lock().unwrap().clear();
+        assert_eq!(f(1, 2, 3, 4, 5, 6), 123_456);
+        assert_eq!(f(9, 8, 7, 6, 5, 4), 987_654);
+        assert_eq!(POINTER_SEEN.lock().unwrap().clone(), [1, 9]);
+    }
+
+    #[test]
+    fn a_tail_jump_is_redirected_and_an_after_stub_can_change_the_return_value() {
+        let t = target as *const () as usize;
+        // jmp target
+        let page = probe(t, vec![0xE9, 0, 0, 0, 0], 0);
+        RAX_STUB.store(after_stub_rax(returned_plus_one).unwrap(), Ordering::Relaxed);
+        // SAFETY: our page, not running.
+        assert!(unsafe { redirect_branch(Branch::Call, page, t, take_return_full) }.is_err());
+        // SAFETY: our page, not running.
+        unsafe { redirect_branch(Branch::Jump, page, t, take_return_full) }.unwrap();
+        // SAFETY: our executable page: a tail call of that four-argument Win64 routine.
+        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(page) };
+        assert_eq!(f(1, 2, 3, 4), 1235);
+        assert_eq!(f(4, 3, 2, 1), 4322);
+        assert!(RAX_RETURNS.with(|s| s.borrow().is_empty()));
+        let code = [0xE9, 0x3B, 0, 0, 0];
+        assert!(is_branch_to(Branch::Jump, &code, 0x1000, 0x1040));
+        assert!(!is_branch_to(Branch::Call, &code, 0x1000, 0x1040));
+        assert!(!is_branch_to(Branch::Jump, &code, 0x1000, 0x1041));
     }
 }

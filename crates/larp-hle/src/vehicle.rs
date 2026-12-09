@@ -188,6 +188,13 @@ fn ptr_ok_u16(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
 }
 
+/// Keyboard driving presses the stand-in pad (`gameinput::mouse::mnk_pad`),
+/// which `native` mode does not run: there the bindings file drives the
+/// vehicle, so it stays off. Other modes as before.
+fn driving_on(mode: mouse::ControlsMode, wanted: bool) -> bool {
+    wanted && mode != mouse::ControlsMode::Native
+}
+
 /// Keyboard driving is on (and the build known).
 pub fn keyboard_driving() -> bool {
     BUILD_OK.load(Ordering::Acquire) && KEYBOARD_DRIVING.load(Ordering::Relaxed)
@@ -204,7 +211,14 @@ pub fn set_keyboard_driving(on: bool) {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    let driving = mouse::keyboard_driving_wanted();
+    // After the native controls went in or did not (`run.rs`'s order).
+    let mode = mouse::effective_mode();
+    let driving = driving_on(mode, mouse::keyboard_driving_wanted());
+    if mode == mouse::ControlsMode::Native && mouse::keyboard_driving_wanted() {
+        tracing::info!(
+            "vehicle controls: keyboard driving is the stand-in pad's (mnk); with the native controls the vehicle sections bind the keys"
+        );
+    }
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
@@ -270,6 +284,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
 /// to be bypassed, the heading / pitch it follows now are kept and its
 /// return taken, so [`ac_returned`] can put them back.
 unsafe extern "C" fn ac_entered(regs: *mut Regs) {
+    crate::controls::trace::thread_seen(crate::controls::trace::Site::AutoCentre);
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let Ok(Some((h, p))) = std::panic::catch_unwind(|| auto_center_state(regs.rcx, regs.rdx))
@@ -750,6 +765,17 @@ mod tests {
             // SAFETY: vehicle and model cover the offsets read by is_aircraft.
             assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
         }
+    }
+
+    #[test]
+    fn keyboard_driving_is_off_in_native_and_as_asked_elsewhere() {
+        use mouse::ControlsMode::{Auto, Mnk, Native, Pad};
+        for mode in [Auto, Mnk, Pad] {
+            assert!(driving_on(mode, true));
+            assert!(!driving_on(mode, false));
+        }
+        assert!(!driving_on(Native, true));
+        assert!(!driving_on(Native, false));
     }
 
     #[test]

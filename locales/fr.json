@@ -31,6 +31,7 @@
         "look.console.next": "Pris en compte au prochain démarrage.",
         "look.controls.mnk": "Clavier et souris",
         "look.controls.pad": "Manette",
+        "look.controls.native": "Clavier et souris (natif)",
         "look.corner.bottom_left": "En bas à gauche",
         "look.corner.bottom_right": "En bas à droite",
         "look.corner.top_left": "En haut à gauche",

@@ -23,8 +23,8 @@ use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style,
-    font::Fonts, icon_class, icon_number, with_alternates,
+    Exported, HookOffsets, ICON_CLASS, Keys, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal,
+    Style, font::Fonts, icon_class, icon_number, with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -167,10 +167,13 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our copy of it redrawn in a style.
+/// A movie the store handed over and our copy of it redrawn in a style,
+/// with the number of the keys it was drawn with ([`Keys::generation`]; 0
+/// but for the native controls' key caps).
 struct Drawn {
     original: Box<[u8]>,
     style: Style,
+    generation: u64,
     redrawn: &'static [u8],
 }
 
@@ -184,22 +187,24 @@ struct Stored {
     served: Vec<(Option<Style>, &'static [u8])>,
 }
 
-/// A served copy of an icon movie, made once for each distinct original and
-/// look of its own icon classes.
+/// A served copy of an icon movie, made once for each distinct original,
+/// look of its own icon classes and keys' number (the key caps look it
+/// carries is drawn with those keys).
 struct Combined {
     original: Box<[u8]>,
     base: Option<Style>,
     link_originals: bool,
+    generation: u64,
     movie: &'static [u8],
 }
 
-/// The redrawn movies, one per distinct original and style; icon movies
-/// that could not be redrawn in a style; and where the store keeps each
-/// original. A redrawn movie is never freed: the title may read it for as
-/// long as it runs.
+/// The redrawn movies, one per distinct original, style and keys' number;
+/// icon movies that could not be redrawn in a style (with that number); and
+/// where the store keeps each original. A redrawn movie is never freed: the
+/// title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<(Style, Box<[u8]>)>,
+    refused: Vec<(Style, Box<[u8]>, u64)>,
     combined: Vec<Combined>,
     stored: Vec<Stored>,
 }
@@ -212,6 +217,63 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     combined: Vec::new(),
     stored: Vec::new(),
 });
+
+/// What [`Kept::lookup`] found for a movie the store handed over.
+#[derive(Debug, PartialEq, Eq)]
+enum Lookup {
+    /// A copy drawn in the style with these keys before, or with earlier
+    /// ones when no more copies are drawn.
+    Drawn(&'static [u8]),
+    /// It could not be drawn in the style with these keys before.
+    Refused,
+    /// No more copies are drawn, and none was of this movie in the style.
+    Full,
+    /// It is to be drawn.
+    Draw,
+}
+
+impl Kept {
+    /// The copy of `original` drawn in `style` with the keys numbered
+    /// `generation`.
+    fn drawn_before(
+        &self,
+        original: &[u8],
+        style: Style,
+        generation: u64,
+    ) -> Option<&'static [u8]> {
+        self.drawn
+            .iter()
+            .find(|drawn| {
+                drawn.style == style
+                    && drawn.generation == generation
+                    && *drawn.original == *original
+            })
+            .map(|drawn| drawn.redrawn)
+    }
+
+    fn lookup(&self, original: &[u8], style: Style, generation: u64) -> Lookup {
+        if let Some(redrawn) = self.drawn_before(original, style, generation) {
+            return Lookup::Drawn(redrawn);
+        }
+        if self.refused.iter().any(|(refused, movie, number)| {
+            *refused == style && *number == generation && **movie == *original
+        }) {
+            return Lookup::Refused;
+        }
+        if self.drawn.len() >= MOST_DRAWN {
+            // Keys drawn before (the native bindings changed more often than
+            // this): the newest copy of this movie in the style, rather than
+            // none.
+            return self
+                .drawn
+                .iter()
+                .rev()
+                .find(|drawn| drawn.style == style && *drawn.original == *original)
+                .map_or(Lookup::Full, |newest| Lookup::Drawn(newest.redrawn));
+        }
+        Lookup::Draw
+    }
+}
 
 fn kept() -> MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
@@ -398,52 +460,42 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// It is not the icon movie.
 struct NotIconMovie;
 
-/// The copy of `original` redrawn in `style`, drawn once for each distinct
-/// original and style. `Ok(None)` when the icon movie cannot be drawn in
+/// The copy of `original` redrawn in `style` with `keys`, drawn once for
+/// each distinct original, style and keys' number (which only the native
+/// controls' keys change). `Ok(None)` when the icon movie cannot be drawn in
 /// it; an icon movie that cannot be drawn in a style is remembered, and not
-/// tried again.
+/// tried again with those keys.
 fn redrawn(
     original: &[u8],
     style: Style,
+    keys: &Keys,
     fonts: &OnceCell<Fonts>,
 ) -> Result<Option<&'static [u8]>, NotIconMovie> {
-    let drawn_before = |kept: &Kept| {
-        kept.drawn
-            .iter()
-            .find(|drawn| drawn.style == style && *drawn.original == *original)
-            .map(|drawn| drawn.redrawn)
-    };
-    let refused_before = |kept: &Kept| {
-        kept.refused
-            .iter()
-            .any(|(refused, movie)| *refused == style && **movie == *original)
-    };
-    {
-        let kept = kept();
-        if let Some(redrawn) = drawn_before(&kept) {
-            return Ok(Some(redrawn));
-        }
-        if refused_before(&kept) {
-            return Ok(None);
-        }
-        if kept.drawn.len() >= MOST_DRAWN {
-            drop(kept);
+    let generation = keys.generation();
+    // The lock is let go before a log line.
+    let found = kept().lookup(original, style, generation);
+    match found {
+        Lookup::Drawn(redrawn) => return Ok(Some(redrawn)),
+        Lookup::Refused => return Ok(None),
+        Lookup::Full => {
             warn_once(Warning::TooManyMovies);
             return Ok(None);
         }
+        Lookup::Draw => {}
     }
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match style.redraw(original, &glyph) {
+    let warning = match style.redraw(original, &glyph, keys) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
-            if let Some(redrawn) = drawn_before(&kept) {
+            if let Some(redrawn) = kept.drawn_before(original, style, generation) {
                 return Ok(Some(redrawn));
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn {
                 original: original.into(),
                 style,
+                generation,
                 redrawn,
             });
             drop(kept);
@@ -464,8 +516,11 @@ fn redrawn(
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !refused_before(&kept) {
-        kept.refused.push((style, original.into()));
+    let known = kept.refused.iter().any(|(refused, movie, number)| {
+        *refused == style && *number == generation && **movie == *original
+    });
+    if kept.refused.len() < MOST_DRAWN && !known {
+        kept.refused.push((style, original.into(), generation));
     }
     drop(kept);
     warn_once(warning);
@@ -474,11 +529,13 @@ fn redrawn(
 
 /// The copy of `original` served when its own icon classes show `base`:
 /// that look (`base_movie`) with every look of `looks` exported under its
-/// alternate classes; made once for each distinct original and base.
+/// alternate classes; made once for each distinct original, base and keys'
+/// number (`generation`, that of the key caps look of `looks`).
 /// `base_movie` itself when that cannot be made, or the cache is full.
 fn combined(
     original: &[u8],
     base: Option<Style>,
+    generation: u64,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
 ) -> &'static [u8] {
@@ -497,6 +554,7 @@ fn combined(
             .find(|made| {
                 made.base == base
                     && made.link_originals == link_originals
+                    && made.generation == generation
                     && *made.original == *original
             })
             .map(|made| made.movie)
@@ -526,6 +584,7 @@ fn combined(
         original: original.into(),
         base,
         link_originals,
+        generation,
         movie,
     });
     drop(kept);
@@ -550,9 +609,17 @@ unsafe fn keep(memory: &InMemory) {
     let fonts = OnceCell::new();
     let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
     if let Some(original) = &original {
+        // The key caps' keys are taken once, outside the lock: the native
+        // controls' answer reads their bindings.
+        let key_caps = styles().contains(&Style::KeyCaps).then(Keys::current);
+        let generation = key_caps.as_ref().map_or(0, Keys::generation);
         let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
         for &style in styles() {
-            match self::redrawn(original, style, &fonts) {
+            let keys = match (style, &key_caps) {
+                (Style::KeyCaps, Some(keys)) => keys,
+                _ => &Keys::Fixed,
+            };
+            match self::redrawn(original, style, keys, &fonts) {
                 Ok(Some(copy)) => redrawn.push((style, copy)),
                 Ok(None) => {}
                 // No other style makes it the icon movie.
@@ -564,7 +631,8 @@ unsafe fn keep(memory: &InMemory) {
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
+                let movie = combined(original, base, generation, base_movie, &looks);
+            served.push((base, movie));
             }
         }
     }
@@ -780,11 +848,55 @@ mod tests {
     use super::super::playstation::tests::title_like;
     use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
     use super::{
-        CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
-        redirected,
-        CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES,
-        TITLE, Title, UiString, UiText, address_text, movie_address,
+        CHOICE, CLASS_LOOKUP, Choice, Drawn, EXPORTED, InMemory, Kept, LARGEST_MOVIE_BYTES,
+        Location, Lookup, MOST_DRAWN, Request, TEXT_BUFFER_BYTES, TITLE, Title, UiString, UiText,
+        VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, address_text, class_lookup, holds_object,
+        movie_address, redirected,
     };
+
+    fn copy(of: &[u8], style: Style, generation: u64, redrawn: &'static [u8]) -> Drawn {
+        Drawn {
+            original: of.into(),
+            style,
+            generation,
+            redrawn,
+        }
+    }
+
+    #[test]
+    fn a_movie_is_drawn_once_per_style_and_keys_number_and_fixed_keys_have_one() {
+        let mut kept = Kept {
+            drawn: Vec::new(),
+            refused: Vec::new(),
+            combined: Vec::new(),
+            stored: Vec::new(),
+        };
+        let keys = Style::KeyCaps;
+        let (movie, other) = (&b"one"[..], &b"two"[..]);
+        assert_eq!(kept.lookup(movie, keys, 0), Lookup::Draw);
+        kept.drawn.push(copy(movie, keys, 0, b"fixed"));
+        // Fixed keys (number 0): the copy, as before the native keys.
+        assert_eq!(kept.lookup(movie, keys, 0), Lookup::Drawn(b"fixed"));
+        // Another style of the same movie is drawn on its own.
+        assert_eq!(kept.lookup(movie, Style::PlayStation, 0), Lookup::Draw);
+        assert_eq!(kept.lookup(other, keys, 0), Lookup::Draw);
+        kept.refused.push((keys, other.into(), 0));
+        assert_eq!(kept.lookup(other, keys, 0), Lookup::Refused);
+        assert_eq!(kept.lookup(other, Style::PlayStation, 0), Lookup::Draw);
+        // The native keys changed: drawn again, and tried again where refused.
+        assert_eq!(kept.lookup(movie, keys, 3), Lookup::Draw);
+        assert_eq!(kept.lookup(other, keys, 3), Lookup::Draw);
+        kept.drawn.push(copy(movie, keys, 3, b"third"));
+        assert_eq!(kept.lookup(movie, keys, 3), Lookup::Drawn(b"third"));
+        // No more room: the newest copy of the movie in the style, or none.
+        while kept.drawn.len() < MOST_DRAWN {
+            kept.drawn.push(copy(b"filler", keys, 0, b"filler"));
+        }
+        assert_eq!(kept.lookup(movie, keys, 4), Lookup::Drawn(b"third"));
+        assert_eq!(kept.lookup(movie, keys, 0), Lookup::Drawn(b"fixed"));
+        assert_eq!(kept.lookup(movie, Style::PlayStation, 0), Lookup::Full);
+        assert_eq!(kept.lookup(b"new", keys, 0), Lookup::Full);
+    }
 
     /// A UI runtime string block: twelve bytes of header, then the text and
     /// its NUL, in words so that it is aligned like the title's.
@@ -1086,7 +1198,7 @@ mod tests {
         let len = broken.len() as u32;
         broken[4..8].copy_from_slice(&len.to_le_bytes());
         let fonts = std::cell::OnceCell::new();
-        let keys = super::redrawn(&broken, Style::KeyCaps, &fonts)
+        let keys = super::redrawn(&broken, Style::KeyCaps, &super::Keys::Fixed, &fonts)
             .ok()
             .flatten()
             .unwrap();
@@ -1095,6 +1207,7 @@ mod tests {
             super::combined(
                 &broken,
                 Some(Style::KeyCaps),
+                super::Keys::Fixed.generation(),
                 keys,
                 &[(None, own), (Some(Style::KeyCaps), keys)]
             ),

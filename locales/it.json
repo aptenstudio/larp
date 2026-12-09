@@ -28,6 +28,7 @@
         "look.console.next": "Ha effetto al prossimo avvio.",
         "look.controls.mnk": "Tastiera e mouse",
         "look.controls.pad": "Gamepad",
+        "look.controls.native": "Tastiera e mouse (nativo)",
         "look.corner.bottom_left": "In basso a sinistra",
         "look.corner.bottom_right": "In basso a destra",
         "look.corner.top_left": "In alto a sinistra",

@@ -29,6 +29,7 @@
         "look.console.next": "Se aplica en el próximo inicio.",
         "look.controls.mnk": "Teclado y ratón",
         "look.controls.pad": "Mando",
+        "look.controls.native": "Teclado y ratón (nativo)",
         "look.corner.bottom_left": "Abajo a la izquierda",
         "look.corner.bottom_right": "Abajo a la derecha",
         "look.corner.top_left": "Arriba a la izquierda",

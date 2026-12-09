@@ -30,6 +30,7 @@
         "look.console.next": "下次啟動時生效。",
         "look.controls.mnk": "鍵盤與滑鼠",
         "look.controls.pad": "手把",
+        "look.controls.native": "鍵盤與滑鼠（原生）",
         "look.corner.bottom_left": "左下",
         "look.corner.bottom_right": "右下",
         "look.corner.top_left": "左上",

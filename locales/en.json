@@ -28,6 +28,7 @@
         "look.console.next": "Takes effect at the next start.",
         "look.controls.mnk": "Keyboard & Mouse",
         "look.controls.pad": "Gamepad",
+        "look.controls.native": "Keyboard & Mouse (native)",
         "look.corner.bottom_left": "Bottom left",
         "look.corner.bottom_right": "Bottom right",
         "look.corner.top_left": "Top left",

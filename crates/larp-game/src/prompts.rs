@@ -2,14 +2,17 @@
 //! button pictures.
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
-//! an icon number, and has icons for gamepad controls only. [`key_caps`]
+//! an icon number, and has icons for gamepad controls only. [`key_caps_with`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
-//! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
-//! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding; they follow a device
-//! change only from the next load of the icon movie (`hook::Pick`), and the
-//! title's animated prompts keep their own pictures.
+//! gamepad binds to the icon's control, or, with the native controls
+//! ([`use_key_source`]), the key their bindings give the control in every
+//! state. [`playstation`] redraws the letters of the buttons as a
+//! PlayStation pad's symbols. [`hook`] hands the redrawn movie to the title.
+//! The movie is recognised by its structure, and nothing of it is kept here.
+//! Prompts do not follow rebinding; they follow a device change only from
+//! the next load of the icon movie (`hook::Pick`), and native keys are drawn
+//! anew only when the store hands the movie over again after the bindings
+//! changed. The title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -48,11 +51,101 @@ impl Style {
         self,
         movie: &[u8],
         glyph: &dyn Fn(char) -> Option<Glyph>,
+        keys: &Keys,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
-            Self::KeyCaps => key_caps(movie, glyph),
+            Self::KeyCaps => key_caps_with(movie, glyph, keys),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
+    }
+}
+
+/// What a key cap of the native controls shows: a virtual key, or a notch
+/// of the mouse wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cap {
+    Key(u8),
+    WheelUp,
+    WheelDown,
+}
+
+/// The native controls' keys (`LARP_CONTROLS=native`), asked each time the
+/// store hands the icon movie over, instead of the stand-in pad's or
+/// `controls.ini`'s.
+#[derive(Clone, Copy)]
+pub struct KeySource {
+    /// The key for each control the native bindings give one, with a
+    /// number that changes whenever the answer may; `None` while the native
+    /// controls are not on (the keys of [`use_bound_keys`] or the stand-in
+    /// pad's are shown then, as without a source).
+    pub caps: fn() -> Option<(u64, Vec<(PadControl, Cap)>)>,
+}
+
+static KEY_SOURCE: OnceLock<KeySource> = OnceLock::new();
+
+/// Has the key caps come from `source` while it has keys to give. Called
+/// before the hook is placed; `false` when given already.
+pub fn use_key_source(source: KeySource) -> bool {
+    KEY_SOURCE.set(source).is_ok()
+}
+
+/// The keys one drawing of the movie labels its caps with, taken once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keys {
+    /// The native controls': (the source's number, each control's key).
+    Native(u64, Vec<(PadControl, Cap)>),
+    /// [`use_bound_keys`]' when given, else the stand-in pad's.
+    Fixed,
+}
+
+impl Keys {
+    /// The native controls' when their source has keys, else [`Keys::Fixed`].
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows hook draws key caps")
+    )]
+    pub(crate) fn current() -> Self {
+        KEY_SOURCE
+            .get()
+            .and_then(|source| (source.caps)())
+            .map_or(Self::Fixed, |(generation, caps)| Self::Native(generation, caps))
+    }
+
+    /// The number a redrawn movie is kept under: 0 for fixed keys.
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows hook keeps redrawn movies")
+    )]
+    pub(crate) fn generation(&self) -> u64 {
+        match self {
+            Self::Native(generation, _) => *generation,
+            Self::Fixed => 0,
+        }
+    }
+
+    /// The labels of `controls`' keys; `None` when one has none, and the
+    /// icon keeps its gamepad picture.
+    fn labels(&self, controls: &[PadControl]) -> Option<Vec<&'static str>> {
+        match self {
+            Self::Native(_, caps) => controls
+                .iter()
+                .map(|control| {
+                    caps.iter()
+                        .find(|(bound_to, _)| bound_to == control)
+                        .and_then(|&(_, cap)| cap_label(cap))
+                })
+                .collect(),
+            Self::Fixed => input_labels(controls),
+        }
+    }
+}
+
+/// What a native key cap shows: a key's label, or the wheel's notch.
+fn cap_label(cap: Cap) -> Option<&'static str> {
+    match cap {
+        Cap::Key(virtual_key) => key_label(virtual_key),
+        Cap::WheelUp => Some("MW\u{2191}"),
+        Cap::WheelDown => Some("MW\u{2193}"),
     }
 }
 
@@ -499,15 +592,25 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// [`key_caps_with`] with the fixed keys.
+#[cfg(test)]
+pub(crate) fn key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    key_caps_with(movie, glyph, &Keys::Fixed)
+}
+
+/// `movie` with each known icon drawn as a key cap of `keys`, labelled
+/// with `glyph`'s outlines.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
 )]
-pub(crate) fn key_caps(
+pub(crate) fn key_caps_with(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
+    keys: &Keys,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
@@ -515,7 +618,7 @@ pub(crate) fn key_caps(
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| keys.labels(controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -532,10 +635,10 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(labels) = controls(*number).and_then(|controls| keys.labels(controls)) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        let Some(label) = label(&labels, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
         };
@@ -841,6 +944,10 @@ pub(crate) fn with_alternates(
         .ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
 }
+
+#[cfg(test)]
+#[path = "prompts/native_tests.rs"]
+mod native_tests;
 
 /// Hand-built movies for the tests of this module and of [`hook`].
 #[cfg(test)]
@@ -1483,8 +1590,8 @@ mod tests {
         own.extend(tag(0, &[]));
         let len = own.len() as u32;
         own[4..8].copy_from_slice(&len.to_le_bytes());
-        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
-        let ps = Style::PlayStation.redraw(&own, &square).unwrap();
+        let keys = Style::KeyCaps.redraw(&own, &square, &super::Keys::Fixed).unwrap();
+        let ps = Style::PlayStation.redraw(&own, &square, &super::Keys::Fixed).unwrap();
         let looks = [
             (None, own.as_slice()),
             (Some(Style::KeyCaps), &keys),
@@ -1550,10 +1657,10 @@ mod tests {
         use larp_formats::gfx::{Change, Movie};
 
         use super::playstation::tests::title_like;
-        use super::{ICON_CLASS, Style, alternate_platform, with_alternates};
+        use super::{ICON_CLASS, Keys, Style, alternate_platform, with_alternates};
 
         let own = title_like();
-        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
+        let keys = Style::KeyCaps.redraw(&own, &square, &Keys::Fixed).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
         let (combined, exported) = with_alternates(&keys, &looks, false).unwrap();

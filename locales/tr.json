@@ -28,6 +28,7 @@
         "look.console.next": "Bir sonraki başlatmada uygulanır.",
         "look.controls.mnk": "Klavye ve Fare",
         "look.controls.pad": "Oyun Kolu",
+        "look.controls.native": "Klavye ve Fare (yerel)",
         "look.corner.bottom_left": "Sol alt",
         "look.corner.bottom_right": "Sağ alt",
         "look.corner.top_left": "Sol üst",

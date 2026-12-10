@@ -651,6 +651,22 @@ fn stand_in_keys_hand_over_one_by_one_and_all_once_native_input_is_live() {
     assert_eq!(taken(&mut t, &mut title), 0);
 }
 
+#[test]
+fn once_the_binding_gave_up_key_targets_go_in_no_more_and_held_ones_come_up() {
+    let l = load(NATIVE);
+    let (mut t, mut title) = (Tick::new(), foot());
+    t.set_native(Some(3), true);
+    title.play.own_pad = false;
+    t.step(&l, &keys(&["Space"]), 0, &mut title);
+    assert_eq!(pushed(&mut title), [(3, 0x0D, true)]);
+    t.set_native(Some(3), false);
+    t.set_gave_up(true);
+    t.step(&l, &keys(&["Space"]), 16, &mut title);
+    assert_eq!(pushed(&mut title), [(3, 0x0D, false)]);
+    t.step(&l, &keys(&["Backspace"]), 32, &mut title);
+    assert!(pushed(&mut title).is_empty());
+}
+
 const WEAPONS: &str = "
 [options]
 aim_key = Mouse2

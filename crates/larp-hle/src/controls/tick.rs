@@ -668,6 +668,11 @@ impl Tick {
                 virt.set(c);
             }
         }
+        if self.gave_up {
+            // The title's lists are its own: nothing new goes in (a key
+            // could still be on a list made before), what is down comes up.
+            virt = KeySet::default();
+        }
         if let Some(dev) = self.kb {
             for c in 0..0x100u16 {
                 let (now_down, was) = (virt.has(c), self.virt_down.has(c));

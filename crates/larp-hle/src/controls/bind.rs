@@ -679,11 +679,11 @@ impl Binder {
         }
         // A mapping bound again (the title gave it a new list, or it is a
         // new mapping at a freed one's address): its older entry is stale.
+        // Order matters only within a turn, and none is part-way while a
+        // pass binds (a controller's returns first; the keys' runs to the
+        // end or stops the pass), so `turn_at` needs no adjusting.
         if let Some(i) = self.lent.iter().position(|e| e.map == map) {
-            self.lent.remove(i);
-            if i < self.turn_at {
-                self.turn_at -= 1;
-            }
+            self.lent.swap_remove(i);
         }
         if self.lent.len() < OURS_MAX {
             self.lent.push(Lent {

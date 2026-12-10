@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use larp_game::settings::{Page, When};
 
+use crate::modules::gameinput::layout::shown;
 use crate::modules::gameinput::mouse;
 
 use super::State;
@@ -1466,8 +1467,11 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
         key_w
     };
+    let reset_all = shown('F').to_string();
     let key_w = if key == 'T' {
-        boxed(c, if pad { "LB / RB" } else { "Q / E" })
+        // The tab keys are read by their place: named as the player's layout prints them.
+        let keys = format!("{} / {}", shown('Q'), shown('E'));
+        boxed(c, if pad { "LB / RB" } else { &keys })
     } else if pad {
         let cx = right - r;
         c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
@@ -1482,7 +1486,7 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
             match key {
                 'A' => "ENTER",
                 'X' => "SPACE",
-                'Y' => "F",
+                'Y' => &reset_all,
                 _ => "ESC",
             },
         )
@@ -1532,7 +1536,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // is in sight. The keys that turn the tabs at both ends.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
-    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
+    let (q, e) = (shown('Q').to_string(), shown('E').to_string());
+    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { (q.as_str(), e.as_str()) };
     let (room0, room1) = (geo.x(76.0), geo.x(985.0));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();

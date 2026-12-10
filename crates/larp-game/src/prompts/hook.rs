@@ -23,8 +23,8 @@ use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, Keys, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal,
-    Style, font::Fonts, icon_class, icon_number, with_alternates,
+    Exported, Generation, HookOffsets, ICON_CLASS, Keys, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE,
+    Layout, Refusal, Style, current_layout, font::Fonts, icon_class, icon_number, with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -168,12 +168,12 @@ fn warn_once(warning: Warning) {
 }
 
 /// A movie the store handed over and our copy of it redrawn in a style,
-/// with the number of the keys it was drawn with ([`Keys::generation`]; 0
-/// but for the native controls' key caps).
+/// with the keys' and keyboard layout's numbers it was drawn with
+/// ([`Generation`]).
 struct Drawn {
     original: Box<[u8]>,
     style: Style,
-    generation: u64,
+    generation: Generation,
     redrawn: &'static [u8],
 }
 
@@ -194,7 +194,7 @@ struct Combined {
     original: Box<[u8]>,
     base: Option<Style>,
     link_originals: bool,
-    generation: u64,
+    generation: Generation,
     movie: &'static [u8],
 }
 
@@ -204,7 +204,7 @@ struct Combined {
 /// title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<(Style, Box<[u8]>, u64)>,
+    refused: Vec<(Style, Box<[u8]>, Generation)>,
     combined: Vec<Combined>,
     stored: Vec<Stored>,
 }
@@ -239,7 +239,7 @@ impl Kept {
         &self,
         original: &[u8],
         style: Style,
-        generation: u64,
+        generation: Generation,
     ) -> Option<&'static [u8]> {
         self.drawn
             .iter()
@@ -251,7 +251,7 @@ impl Kept {
             .map(|drawn| drawn.redrawn)
     }
 
-    fn lookup(&self, original: &[u8], style: Style, generation: u64) -> Lookup {
+    fn lookup(&self, original: &[u8], style: Style, generation: Generation) -> Lookup {
         if let Some(redrawn) = self.drawn_before(original, style, generation) {
             return Lookup::Drawn(redrawn);
         }
@@ -261,8 +261,8 @@ impl Kept {
             return Lookup::Refused;
         }
         if self.drawn.len() >= MOST_DRAWN {
-            // Keys drawn before (the native bindings changed more often than
-            // this): the newest copy of this movie in the style, rather than
+            // Keys drawn before (the native bindings or the keyboard layout
+            // changed more often than this): the newest copy of this movie in the style, rather than
             // none.
             return self
                 .drawn
@@ -460,18 +460,19 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// It is not the icon movie.
 struct NotIconMovie;
 
-/// The copy of `original` redrawn in `style` with `keys`, drawn once for
-/// each distinct original, style and keys' number (which only the native
-/// controls' keys change). `Ok(None)` when the icon movie cannot be drawn in
+/// The copy of `original` redrawn in `style` with `keys` and the player's
+/// keyboard `layout`, drawn once for each distinct original, style and
+/// [`Generation`] (the native controls' keys and the layout change it). `Ok(None)` when the icon movie cannot be drawn in
 /// it; an icon movie that cannot be drawn in a style is remembered, and not
 /// tried again with those keys.
 fn redrawn(
     original: &[u8],
     style: Style,
     keys: &Keys,
+    layout: &Layout,
     fonts: &OnceCell<Fonts>,
 ) -> Result<Option<&'static [u8]>, NotIconMovie> {
-    let generation = keys.generation();
+    let generation = Generation::of(keys, layout);
     // The lock is let go before a log line.
     let found = kept().lookup(original, style, generation);
     match found {
@@ -484,7 +485,7 @@ fn redrawn(
         Lookup::Draw => {}
     }
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match style.redraw(original, &glyph, keys) {
+    let warning = match style.redraw(original, &glyph, keys, &layout.printed) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -535,7 +536,7 @@ fn redrawn(
 fn combined(
     original: &[u8],
     base: Option<Style>,
-    generation: u64,
+    generation: Generation,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
 ) -> &'static [u8] {
@@ -609,17 +610,18 @@ unsafe fn keep(memory: &InMemory) {
     let fonts = OnceCell::new();
     let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
     if let Some(original) = &original {
-        // The key caps' keys are taken once, outside the lock: the native
-        // controls' answer reads their bindings.
+        // The key caps' keys and the keyboard layout are taken once,
+        // outside the lock: the native controls' answer reads their bindings.
         let key_caps = styles().contains(&Style::KeyCaps).then(Keys::current);
-        let generation = key_caps.as_ref().map_or(0, Keys::generation);
+        let layout = current_layout();
+        let generation = Generation::of(key_caps.as_ref().unwrap_or(&Keys::Fixed), &layout);
         let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
         for &style in styles() {
             let keys = match (style, &key_caps) {
                 (Style::KeyCaps, Some(keys)) => keys,
                 _ => &Keys::Fixed,
             };
-            match self::redrawn(original, style, keys, &fonts) {
+            match self::redrawn(original, style, keys, &layout, &fonts) {
                 Ok(Some(copy)) => redrawn.push((style, copy)),
                 Ok(None) => {}
                 // No other style makes it the icon movie.
@@ -847,6 +849,7 @@ mod tests {
 
     use super::super::playstation::tests::title_like;
     use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
+    use super::super::Generation;
     use super::{
         CHOICE, CLASS_LOOKUP, Choice, Drawn, EXPORTED, InMemory, Kept, LARGEST_MOVIE_BYTES,
         Location, Lookup, MOST_DRAWN, Request, TEXT_BUFFER_BYTES, TITLE, Title, UiString, UiText,
@@ -854,11 +857,16 @@ mod tests {
         movie_address, redirected,
     };
 
+    /// Keys numbered `keys` with the first layout.
+    fn keys_numbered(keys: u64) -> Generation {
+        Generation { keys, layout: 0 }
+    }
+
     fn copy(of: &[u8], style: Style, generation: u64, redrawn: &'static [u8]) -> Drawn {
         Drawn {
             original: of.into(),
             style,
-            generation,
+            generation: keys_numbered(generation),
             redrawn,
         }
     }
@@ -873,29 +881,32 @@ mod tests {
         };
         let keys = Style::KeyCaps;
         let (movie, other) = (&b"one"[..], &b"two"[..]);
-        assert_eq!(kept.lookup(movie, keys, 0), Lookup::Draw);
+        assert_eq!(kept.lookup(movie, keys, keys_numbered(0)), Lookup::Draw);
         kept.drawn.push(copy(movie, keys, 0, b"fixed"));
         // Fixed keys (number 0): the copy, as before the native keys.
-        assert_eq!(kept.lookup(movie, keys, 0), Lookup::Drawn(b"fixed"));
+        assert_eq!(kept.lookup(movie, keys, keys_numbered(0)), Lookup::Drawn(b"fixed"));
         // Another style of the same movie is drawn on its own.
-        assert_eq!(kept.lookup(movie, Style::PlayStation, 0), Lookup::Draw);
-        assert_eq!(kept.lookup(other, keys, 0), Lookup::Draw);
-        kept.refused.push((keys, other.into(), 0));
-        assert_eq!(kept.lookup(other, keys, 0), Lookup::Refused);
-        assert_eq!(kept.lookup(other, Style::PlayStation, 0), Lookup::Draw);
+        assert_eq!(kept.lookup(movie, Style::PlayStation, keys_numbered(0)), Lookup::Draw);
+        assert_eq!(kept.lookup(other, keys, keys_numbered(0)), Lookup::Draw);
+        kept.refused.push((keys, other.into(), keys_numbered(0)));
+        assert_eq!(kept.lookup(other, keys, keys_numbered(0)), Lookup::Refused);
+        assert_eq!(kept.lookup(other, Style::PlayStation, keys_numbered(0)), Lookup::Draw);
         // The native keys changed: drawn again, and tried again where refused.
-        assert_eq!(kept.lookup(movie, keys, 3), Lookup::Draw);
-        assert_eq!(kept.lookup(other, keys, 3), Lookup::Draw);
+        assert_eq!(kept.lookup(movie, keys, keys_numbered(3)), Lookup::Draw);
+        assert_eq!(kept.lookup(other, keys, keys_numbered(3)), Lookup::Draw);
         kept.drawn.push(copy(movie, keys, 3, b"third"));
-        assert_eq!(kept.lookup(movie, keys, 3), Lookup::Drawn(b"third"));
+        assert_eq!(kept.lookup(movie, keys, keys_numbered(3)), Lookup::Drawn(b"third"));
+        // The same keys with another keyboard layout: drawn again.
+        let azerty = Generation { keys: 3, layout: 1 };
+        assert_eq!(kept.lookup(movie, keys, azerty), Lookup::Draw);
         // No more room: the newest copy of the movie in the style, or none.
         while kept.drawn.len() < MOST_DRAWN {
             kept.drawn.push(copy(b"filler", keys, 0, b"filler"));
         }
-        assert_eq!(kept.lookup(movie, keys, 4), Lookup::Drawn(b"third"));
-        assert_eq!(kept.lookup(movie, keys, 0), Lookup::Drawn(b"fixed"));
-        assert_eq!(kept.lookup(movie, Style::PlayStation, 0), Lookup::Full);
-        assert_eq!(kept.lookup(b"new", keys, 0), Lookup::Full);
+        assert_eq!(kept.lookup(movie, keys, keys_numbered(4)), Lookup::Drawn(b"third"));
+        assert_eq!(kept.lookup(movie, keys, keys_numbered(0)), Lookup::Drawn(b"fixed"));
+        assert_eq!(kept.lookup(movie, Style::PlayStation, keys_numbered(0)), Lookup::Full);
+        assert_eq!(kept.lookup(b"new", keys, keys_numbered(0)), Lookup::Full);
     }
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -1198,7 +1209,8 @@ mod tests {
         let len = broken.len() as u32;
         broken[4..8].copy_from_slice(&len.to_le_bytes());
         let fonts = std::cell::OnceCell::new();
-        let keys = super::redrawn(&broken, Style::KeyCaps, &super::Keys::Fixed, &fonts)
+        let layout = super::Layout::default();
+        let keys = super::redrawn(&broken, Style::KeyCaps, &super::Keys::Fixed, &layout, &fonts)
             .ok()
             .flatten()
             .unwrap();
@@ -1207,7 +1219,7 @@ mod tests {
             super::combined(
                 &broken,
                 Some(Style::KeyCaps),
-                super::Keys::Fixed.generation(),
+                super::Generation::of(&super::Keys::Fixed, &layout),
                 keys,
                 &[(None, own), (Some(Style::KeyCaps), keys)]
             ),

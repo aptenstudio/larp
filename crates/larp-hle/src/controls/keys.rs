@@ -112,6 +112,7 @@ const KEYS: &[(&str, u16)] = &[
     ("Backslash", 0xDC),
     ("RBracket", 0xDD),
     ("Quote", 0xDE),
+    ("IntlBackslash", 0xE2),
 ];
 
 pub fn key_code(name: &str) -> Option<u16> {

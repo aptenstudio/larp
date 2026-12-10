@@ -15,8 +15,9 @@
 //! changed. The title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use larp_core::keyboard::{self, Printed};
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
     fallback_key,
@@ -52,9 +53,10 @@ impl Style {
         movie: &[u8],
         glyph: &dyn Fn(char) -> Option<Glyph>,
         keys: &Keys,
+        printed: &Printed,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
-            Self::KeyCaps => key_caps_with(movie, glyph, keys),
+            Self::KeyCaps => key_caps_with(movie, glyph, keys, printed),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
@@ -123,27 +125,28 @@ impl Keys {
         }
     }
 
-    /// The labels of `controls`' keys; `None` when one has none, and the
-    /// icon keeps its gamepad picture.
-    fn labels(&self, controls: &[PadControl]) -> Option<Vec<&'static str>> {
+    /// The labels of `controls`' keys, letters and punctuation as `printed`
+    /// has them; `None` when one has none, and the icon keeps its gamepad
+    /// picture.
+    fn labels(&self, controls: &[PadControl], printed: &Printed) -> Option<Vec<&'static str>> {
         match self {
             Self::Native(_, caps) => controls
                 .iter()
                 .map(|control| {
                     caps.iter()
                         .find(|(bound_to, _)| bound_to == control)
-                        .and_then(|&(_, cap)| cap_label(cap))
+                        .and_then(|&(_, cap)| cap_label(cap, printed))
                 })
                 .collect(),
-            Self::Fixed => input_labels(controls),
+            Self::Fixed => input_labels(controls, printed),
         }
     }
 }
 
 /// What a native key cap shows: a key's label, or the wheel's notch.
-fn cap_label(cap: Cap) -> Option<&'static str> {
+fn cap_label(cap: Cap, printed: &Printed) -> Option<&'static str> {
     match cap {
-        Cap::Key(virtual_key) => key_label(virtual_key),
+        Cap::Key(virtual_key) => key_label(virtual_key, printed),
         Cap::WheelUp => Some("MW\u{2191}"),
         Cap::WheelDown => Some("MW\u{2193}"),
     }
@@ -267,12 +270,15 @@ pub(crate) struct Glyph {
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
-fn key_label(virtual_key: u8) -> Option<&'static str> {
-    const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    const DIGITS: &str = "0123456789";
+/// A key named by its place (letters, digits, punctuation:
+/// [`keyboard::placed`]) shows what the player's layout prints there
+/// (`printed`), so forward reads Z on AZERTY. Mouse buttons (virtual keys
+/// 1, 2, 4, 5 and 6) and the modifiers are there for the mouse and keyboard
+/// bindings ([`use_bound_keys`]); the stand-in pad binds none of them.
+fn key_label(virtual_key: u8, printed: &Printed) -> Option<&'static str> {
+    if keyboard::is_placed(virtual_key) {
+        return printed.glyph(virtual_key).and_then(glyph_text);
+    }
     Some(match virtual_key {
         0x01 => "LMB",
         0x02 => "RMB",
@@ -310,29 +316,98 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
-        b'0'..=b'9' => {
-            let at = usize::from(virtual_key - b'0');
-            DIGITS.get(at..=at)?
-        }
-        b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
-            let at = usize::from(letter.wrapping_sub(b'A'));
-            LETTERS.get(at..=at)?
-        }
         _ => return None,
     })
 }
 
-/// The letter the player's keyboard prints where the US layout has each of A to Z, for
-/// the letters read by their place (`larp_core::pad::LETTER_POSITIONS`): on AZERTY the
-/// prompt for forward shows Z, the key pressed, not W. Unset: the US letters.
-static PRINTED: OnceLock<[u8; 26]> = OnceLock::new();
+/// The text of one glyph, kept for the rest of the run: labels are
+/// `'static` (a drawn movie is), and a layout prints a few dozen characters.
+/// `None` once [`MOST_GLYPH_TEXTS`] different ones were asked for.
+fn glyph_text(glyph: char) -> Option<&'static str> {
+    static TEXTS: Mutex<Vec<(char, &'static str)>> = Mutex::new(Vec::new());
+    let mut texts = TEXTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&(_, text)) = texts.iter().find(|(kept, _)| *kept == glyph) {
+        return Some(text);
+    }
+    if texts.len() >= MOST_GLYPH_TEXTS {
+        return None;
+    }
+    let text: &'static str = Box::leak(glyph.to_string().into_boxed_str());
+    texts.push((glyph, text));
+    Some(text)
+}
 
-/// Has the prompts name letters as `printed` gives them (`gameinput::printed_letters`).
-/// Called before the hook is placed; `false` when given already.
-pub fn use_printed_letters(printed: [u8; 26]) -> bool {
-    PRINTED.set(printed).is_ok()
+/// Far more characters than every layout's places hold together.
+const MOST_GLYPH_TEXTS: usize = 2048;
+
+/// The player's keyboard layout as the key caps are drawn with it: what it
+/// prints at each place, and a number that changes with it.
+#[derive(Debug, Default)]
+pub(crate) struct Layout {
+    pub(crate) generation: u64,
+    pub(crate) printed: Printed,
+}
+
+static LAYOUT: Mutex<Option<Arc<Layout>>> = Mutex::new(None);
+
+/// The layout to draw key caps with: the last one given to [`use_layout`],
+/// the US layout before that.
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn current_layout() -> Arc<Layout> {
+    LAYOUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(Arc::default)
+        .clone()
+}
+
+/// Has the key caps show what `printed` (the player's keyboard layout)
+/// prints at each place, from the icon movie's next hand-over. `true` when
+/// that changes what they show.
+pub fn use_layout(printed: Printed) -> bool {
+    let mut layout = LAYOUT.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = layout.get_or_insert_with(Arc::default);
+    match next_layout(now, printed) {
+        Some(next) => {
+            *now = Arc::new(next);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The layout after `now` when the player's prints `printed`: a new number
+/// for a change, `None` for the same glyphs (nothing to redraw).
+fn next_layout(now: &Layout, printed: Printed) -> Option<Layout> {
+    (now.printed != printed).then(|| Layout {
+        generation: now.generation.wrapping_add(1),
+        printed,
+    })
+}
+
+/// What a drawing of the key caps was made with: the keys' number
+/// ([`Keys::generation`]) and the layout's ([`Layout`]). A drawing is kept
+/// under it and served again only to the same pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Generation {
+    pub(crate) keys: u64,
+    pub(crate) layout: u64,
+}
+
+impl Generation {
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows hook keeps redrawn movies")
+    )]
+    pub(crate) fn of(keys: &Keys, layout: &Layout) -> Self {
+        Self {
+            keys: keys.generation(),
+            layout: layout.generation,
+        }
+    }
 }
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
@@ -348,8 +423,8 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+fn input_labels(controls: &[PadControl], printed: &Printed) -> Option<Vec<&'static str>> {
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, printed)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -357,6 +432,7 @@ fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
+    printed: &Printed,
 ) -> Option<Vec<&'static str>> {
     controls
         .iter()
@@ -365,8 +441,8 @@ fn labels_for(
                 .iter()
                 .filter(|(bound_to, _)| *bound_to == control)
                 .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+                .find_map(|&key| key_label(key, printed)),
+            None => key_label(fallback_key(control), printed),
         })
         .collect()
 }
@@ -598,11 +674,11 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with(movie, glyph, &Keys::Fixed)
+    key_caps_with(movie, glyph, &Keys::Fixed, &Printed::US)
 }
 
 /// `movie` with each known icon drawn as a key cap of `keys`, labelled
-/// with `glyph`'s outlines.
+/// with `glyph`'s outlines, letters and punctuation as `printed` has them.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
@@ -611,6 +687,7 @@ pub(crate) fn key_caps_with(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
     keys: &Keys,
+    printed: &Printed,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
@@ -618,7 +695,7 @@ pub(crate) fn key_caps_with(
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| keys.labels(controls(number)?))
+        .filter_map(|&(number, _)| keys.labels(controls(number)?, printed))
         .flatten()
         .flat_map(str::chars)
     {
@@ -635,7 +712,7 @@ pub(crate) fn key_caps_with(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(labels) = controls(*number).and_then(|controls| keys.labels(controls)) else {
+        let Some(labels) = controls(*number).and_then(|controls| keys.labels(controls, printed)) else {
             continue;
         };
         let Some(label) = label(&labels, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -1102,8 +1179,8 @@ mod tests {
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(input_labels(&move_right_stick, &larp_core::keyboard::Printed::US), Some(vec!["I", "J"]));
+        assert_eq!(input_labels(&[C::RightStick], &larp_core::keyboard::Printed::US), Some(vec!["H"]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -1422,8 +1499,8 @@ mod tests {
 
         redrawn_only(&enter, |id| id / 100 == 30);
         redrawn_only(&backspace, |id| id / 100 == 31);
-        assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
-        assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
+        assert_eq!(key_label(VK_RETURN, &larp_core::keyboard::Printed::US), Some("\u{21B5}"));
+        assert_eq!(key_label(VK_BACK, &larp_core::keyboard::Printed::US), Some("\u{232B}"));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));
         assert_eq!(controls(31), Some(&[PadControl::B][..]));
     }
@@ -1445,12 +1522,12 @@ mod tests {
     #[test]
     fn every_key_of_the_stand_in_pad_has_a_label() {
         for control in ICONS.iter().flat_map(|(_, controls)| controls.iter()) {
-            assert!(key_label(fallback_key(*control)).is_some(), "{control:?}");
+            assert!(key_label(fallback_key(*control), &larp_core::keyboard::Printed::US).is_some(), "{control:?}");
         }
-        assert_eq!(key_label(0x1B), Some("Esc"));
-        assert_eq!(key_label(b'Q'), Some("Q"));
-        assert_eq!(key_label(0x70), Some("F1"));
-        assert_eq!(key_label(0xFF), None);
+        assert_eq!(key_label(0x1B, &larp_core::keyboard::Printed::US), Some("Esc"));
+        assert_eq!(key_label(b'Q', &larp_core::keyboard::Printed::US), Some("Q"));
+        assert_eq!(key_label(0x70, &larp_core::keyboard::Printed::US), Some("F1"));
+        assert_eq!(key_label(0xFF, &larp_core::keyboard::Printed::US), None);
     }
 
     #[test]
@@ -1466,19 +1543,9 @@ mod tests {
             (PadControl::RightStickLeft, vec![b'J']),
             (PadControl::RightStickRight, vec![b'L']),
         ];
-        assert_eq!(
-            labels_for(Some(&bound), &[PadControl::A]),
-            Some(vec!["Shift"])
-        );
-        assert_eq!(
-            labels_for(Some(&bound), &[PadControl::RightTrigger]),
-            Some(vec!["LMB"])
-        );
-        assert_eq!(
-            labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
-            Some(vec!["Space", "5"])
-        );
-
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], &larp_core::keyboard::Printed::US), Some(vec!["Shift"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], &larp_core::keyboard::Printed::US), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], &larp_core::keyboard::Printed::US), Some(vec!["Space", "5"]));
         assert_eq!(
             labels_for(
                 Some(&bound),
@@ -1488,13 +1555,14 @@ mod tests {
                     PadControl::RightStickLeft,
                     PadControl::RightStickRight,
                 ],
+                &larp_core::keyboard::Printed::US,
             ),
             Some(vec!["I", "K", "J", "L"]),
         );
         // The stick itself has no keyboard key; keep its gamepad picture.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStick]), None);
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStick], &larp_core::keyboard::Printed::US), None);
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::A], &larp_core::keyboard::Printed::US), Some(vec!["\u{21B5}"]));
     }
 
     fn line(x: i32, y: i32) -> Edge {
@@ -1590,8 +1658,12 @@ mod tests {
         own.extend(tag(0, &[]));
         let len = own.len() as u32;
         own[4..8].copy_from_slice(&len.to_le_bytes());
-        let keys = Style::KeyCaps.redraw(&own, &square, &super::Keys::Fixed).unwrap();
-        let ps = Style::PlayStation.redraw(&own, &square, &super::Keys::Fixed).unwrap();
+        let keys = Style::KeyCaps
+            .redraw(&own, &square, &super::Keys::Fixed, &super::Printed::US)
+            .unwrap();
+        let ps = Style::PlayStation
+            .redraw(&own, &square, &super::Keys::Fixed, &super::Printed::US)
+            .unwrap();
         let looks = [
             (None, own.as_slice()),
             (Some(Style::KeyCaps), &keys),
@@ -1660,7 +1732,7 @@ mod tests {
         use super::{ICON_CLASS, Keys, Style, alternate_platform, with_alternates};
 
         let own = title_like();
-        let keys = Style::KeyCaps.redraw(&own, &square, &Keys::Fixed).unwrap();
+        let keys = Style::KeyCaps.redraw(&own, &square, &Keys::Fixed, &larp_core::keyboard::Printed::US).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
         let (combined, exported) = with_alternates(&keys, &looks, false).unwrap();

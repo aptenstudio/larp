@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+pub(crate) mod layout;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -1212,10 +1213,13 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        // larp's own readers (the settings menu, the bindings, the stand-in
+        // pad) name keys by their place; the title gets them as reported.
+        let placed = layout::by_place(&keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let blocked = menu_input(&pads, &placed) || larp_gpu::pipeline::holding_input();
+        let events = self.state().poll(&self.devices, pads, keys, placed, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -1261,6 +1265,7 @@ impl State {
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
+        mut placed: Vec<KeyState>,
         blocked: bool,
     ) -> Vec<Event> {
         let now = now();
@@ -1268,12 +1273,13 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+            placed.clear();
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
         }
         if mouse::controls_mode() == mouse::ControlsMode::Native {
-            crate::controls::sampling::set_keys(keys.iter().map(|k| k.virtual_key));
+            crate::controls::sampling::set_keys(placed.iter().map(|k| k.virtual_key));
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1282,7 +1288,7 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if mapped { fallback(&placed) } else { PadState::default() };
         let merge: fn(PadState, &PadState) -> PadState = if native_controls() { with_native } else { with_keys };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
@@ -1949,7 +1955,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC_EX,
+        MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2138,17 +2145,32 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Keys held down while our process has focus, none without it; their
+    /// scan codes from the keyboard layout of the window they go to.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
+        let Some(layout) = focused_layout() else {
             return Vec::new();
-        }
+        };
+        super::layout::follow(layout.addr(), || printed(layout));
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        key_states(held, layout)
+    }
+
+    /// What `layout` prints at each place: the virtual key at each scan code
+    /// and the character it types without Shift.
+    fn printed(layout: HKL) -> larp_core::keyboard::Printed {
+        larp_core::keyboard::Printed::read(|scan| {
+            // SAFETY: plain queries; an unknown code gives 0.
+            unsafe {
+                let vk = MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, layout);
+                let typed = if vk == 0 { 0 } else { MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout) };
+                (vk, typed)
+            }
+        })
     }
 
     #[cfg(test)]
@@ -2157,7 +2179,8 @@ mod host {
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
-            let keys = key_states([b'A', b'B', b'Z'].into_iter());
+            // SAFETY: plain query (this thread's layout).
+            let keys = key_states(b"ABZ".iter().copied(), unsafe { GetKeyboardLayout(0) });
 
             assert_eq!(
                 keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
@@ -2215,11 +2238,11 @@ mod host {
         assert_eq!(extended_scan(b'W', 0x11), 0x11);
     }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+    fn key_states(held: impl Iterator<Item = u8>, layout: HKL) -> Vec<KeyState> {
         let native = super::native_controls();
         held.map(|vk| KeyState {
             // SAFETY: plain query.
-            scan_code: match unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) } {
+            scan_code: match unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout) } {
                 code if native => extended_scan(vk, code),
                 code => code,
             },
@@ -2231,13 +2254,16 @@ mod host {
         .collect()
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// The keyboard layout of the foreground window when it is one of ours
+    /// (the title's or our fallback); `None` when another process has focus.
+    /// A layout is kept per thread, and this one may never have taken the
+    /// player's switch: the window's own thread has.
+    fn focused_layout() -> Option<HKL> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            (process == GetCurrentProcessId()).then(|| GetKeyboardLayout(thread))
         }
     }
 

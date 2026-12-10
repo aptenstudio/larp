@@ -281,7 +281,7 @@ mod tests {
         let characters: Vec<char> = ICONS
             .iter()
             .flat_map(|(_, controls)| controls.iter())
-            .filter_map(|&control| key_label(fallback_key(control)))
+            .filter_map(|&control| key_label(fallback_key(control), &larp_core::keyboard::Printed::US))
             .flat_map(str::chars)
             .collect();
 

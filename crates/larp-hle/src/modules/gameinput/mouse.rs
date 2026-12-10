@@ -792,6 +792,7 @@ fn parse_vk(name: &str) -> Option<u8> {
         "BACKSLASH" | "\\" => Some(0xDC),
         "GRAVE" | "TILDE" | "`" => Some(0xC0),
         "QUOTE" | "'" => Some(0xDE),
+        "INTLBACKSLASH" => Some(0xE2),
         _ => None,
     }
 }
@@ -849,6 +850,7 @@ fn vk_name(vk: u8) -> String {
         0xDC => "Backslash".to_owned(),
         0xC0 => "Grave".to_owned(),
         0xDE => "Quote".to_owned(),
+        0xE2 => "IntlBackslash".to_owned(),
         other => format!("0x{other:02X}"),
     }
 }
@@ -903,6 +905,35 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
+}
+
+/// The key of a key message named by its place (`larp_core::keyboard::placed`): its
+/// virtual key (`wparam`) at the scan code in bits 16-23 of `lparam`, 0xE0-prefixed when
+/// bit 24 marks an extended key.
+fn key_place(wparam: usize, lparam: isize) -> u8 {
+    let Ok(vk) = u8::try_from(wparam) else {
+        return 0;
+    };
+    let scan = ((lparam >> 16) & 0xFF) as u32;
+    let extended = if lparam & (1 << 24) != 0 { 0xE000 } else { 0 };
+    larp_core::keyboard::placed(vk, scan | extended)
+}
+
+/// A key's name for the settings menu: what the player's layout prints, for a key named by
+/// its place where that differs from the US key (Z for W on AZERTY), else its file name.
+fn shown_name(vk: u8) -> String {
+    let printed = super::layout::printed();
+    match printed.glyph(vk) {
+        Some(glyph) if larp_core::keyboard::Printed::US.glyph(vk) != Some(glyph) => glyph.to_string(),
+        _ => vk_name(vk),
+    }
+}
+
+/// `text` (key names, comma-separated) as the settings menu shows it ([`shown_name`]);
+/// `None` when no part names a key.
+fn shown_names(text: &str) -> Option<String> {
+    let names: Vec<String> = text.split(',').filter_map(|p| parse_vk(p.trim()).map(shown_name)).collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
@@ -1530,23 +1561,17 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
                 "(unbound)".to_owned()
             } else {
-                let names: Vec<String> = trimmed
-                    .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
-                    .collect();
-                if names.is_empty() {
-                    meta.default_text.to_owned()
-                } else {
-                    names.join(", ")
-                }
+                shown_names(trimmed)
+                    .or_else(|| shown_names(meta.default_text))
+                    .unwrap_or_else(|| meta.default_text.to_owned())
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| shown_name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
-        None => meta.default_text.to_owned(),
+        None => shown_names(meta.default_text).unwrap_or_else(|| meta.default_text.to_owned()),
     }
 }
 
@@ -3144,11 +3169,13 @@ pub fn handle_window_message(
                     return true;
                 } else if owns_capture(target) && effective_mode() != ControlsMode::Native {
                     // `native` binds the brackets (the indicators): sensitivity is in F10 there.
-                    if wparam == 0xDB /* '[' */ {
+                    // The keys at the US [ and ] places, whatever the layout prints on them.
+                    let place = key_place(wparam, lparam);
+                    if place == 0xDB /* '[' */ {
                         let next = adjust_sensitivity(1.0 / 1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity decreased");
                         return true;
-                    } else if wparam == 0xDD /* ']' */ {
+                    } else if place == 0xDD /* ']' */ {
                         let next = adjust_sensitivity(1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity increased");
                         return true;

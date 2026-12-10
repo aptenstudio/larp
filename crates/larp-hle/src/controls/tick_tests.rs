@@ -599,6 +599,25 @@ fn while_the_wheel_is_open_the_mouse_is_its_pointer_and_keys_win_over_it() {
 }
 
 #[test]
+fn a_menu_arrow_holds_its_key_target_on_the_titles_keyboard_while_held() {
+    let l = load("[menu : -]\nUp = key:W\n[foot]\nUp =\n");
+    let (mut t, mut title) = (Tick::new(), foot());
+    t.set_native(Some(3), true);
+    title.play.own_pad = false;
+    t.step(&l, &keys(&["Up"]), 0, &mut title);
+    t.step(&l, &keys(&["Up"]), 16, &mut title);
+    t.step(&l, &keys(&["Up"]), 400, &mut title);
+    // Down once and held (the title repeats a held key itself), up on release.
+    assert_eq!(pushed(&mut title), [(3, u16::from(b'W'), true)]);
+    t.step(&l, &Sample::default(), 416, &mut title);
+    assert_eq!(pushed(&mut title), [(3, u16::from(b'W'), false)]);
+    // On foot the arrow presses nothing of larp's.
+    title.play.own_pad = true;
+    t.step(&l, &keys(&["Up"]), 432, &mut title);
+    assert!(pushed(&mut title).is_empty());
+}
+
+#[test]
 fn stand_in_keys_hand_over_one_by_one_and_all_once_native_input_is_live() {
     let l = load(NATIVE);
     let (mut t, mut title) = (Tick::new(), foot());

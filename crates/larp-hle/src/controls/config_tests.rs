@@ -279,6 +279,27 @@ fn the_default_file_rests_on_backspace_and_crouches_alone_on_ctrl() {
 }
 
 #[test]
+fn the_default_arrows_also_move_the_lists_w_and_s_move_in_menus_only() {
+    let c = default_file();
+    let key = |k: &str| key_code(k).unwrap();
+    // The lists' action, which a pad's D-pad and stick share, is on one key each.
+    assert_eq!(native_key(&c, "FRONTEND_NAV_UP"), [key("W")]);
+    assert_eq!(native_key(&c, "FRONTEND_NAV_DOWN"), [key("S")]);
+    // The arrows keep their own D-pad actions natively...
+    assert_eq!(native_key(&c, "GAME_MENU_UP"), [key("Up")]);
+    assert_eq!(native_key(&c, "FRONTEND_DOWN"), [key("Down")]);
+    // ... and in menus press W / S too.
+    for (arrow, list_key) in [("Up", "W"), ("Down", "S")] {
+        let menu = c.lookup(&c.chain("menu", false), key(arrow)).unwrap();
+        let what: Vec<_> = menu.iter().map(|t| &t.what).collect();
+        assert_eq!(what, [&What::Key(key(list_key))], "{arrow}");
+        // Not on foot: there the arrows are the D-pad only.
+        let foot = c.lookup(&c.chain("foot", false), key(arrow)).unwrap_or_default();
+        assert!(foot.iter().all(|t| !matches!(t.what, What::Key(_))), "{arrow}");
+    }
+}
+
+#[test]
 fn the_default_aim_wheel_zooms_scopes_and_binoculars() {
     let c = default_file();
     let names = |k: &str| -> Vec<String> {

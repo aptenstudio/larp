@@ -582,6 +582,22 @@ mod native_tests {
     }
 
     #[test]
+    fn the_stand_in_pad_reads_keys_by_their_place_and_the_title_keeps_the_hosts_names() {
+        // QWERTZ: the key printed Z is at the US Y place, and Y at the US Z place.
+        let held = [
+            KeyState { virtual_key: b'Z', scan_code: 0x15, ..Default::default() },
+            KeyState { virtual_key: 0x0D, scan_code: 0x1C, ..Default::default() },
+        ];
+        let placed = layout::by_place(&held);
+        // The key at Y's place presses Y; Enter is A on every layout.
+        assert_eq!(native_pad(&placed, 0, &PadOut::default()).buttons, Y | A);
+        // Read as the host names it, the same key would not press Y.
+        assert_eq!(native_pad(&held, 0, &PadOut::default()).buttons, A);
+        // The title's keyboard reading is the host's own list, unchanged.
+        assert_eq!(held.map(|k| k.virtual_key), [b'Z', 0x0D]);
+    }
+
+    #[test]
     fn pad_targets_press_the_pad_and_a_real_pad_is_never_lowered() {
         let out = PadOut {
             buttons: 1 << 2 | 1 << 6 | 1 << 15,
@@ -1956,7 +1972,7 @@ mod host {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC_EX,
-        MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, MapVirtualKeyW,
+        MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2189,10 +2205,65 @@ mod host {
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
 
+        /// The host's own layout tables, through the code the poll runs: on each, the key
+        /// a layout has at a place is read back as that place's US key, and French and
+        /// German print what their keyboards do. A layout the host does not have (it
+        /// answers with its default one, as under Wine) is checked for the first only.
+        #[test]
+        fn on_the_hosts_layouts_a_key_reads_as_its_place_and_caps_show_what_it_prints() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyboardLayoutList, KLF_NOTELLSHELL, LoadKeyboardLayoutW, UnloadKeyboardLayout,
+            };
+            // (layout name, its language, what it prints at the US W, A, Q, Y, [ places)
+            let layouts: [(&str, usize, Option<[char; 5]>); 5] = [
+                ("0000040C", 0x040C, Some(['Z', 'Q', 'A', 'Y', '^'])),
+                ("00000407", 0x0407, Some(['W', 'A', 'Q', 'Z', 'Ü'])),
+                ("00010409", 0x0409, None),
+                ("00000419", 0x0419, Some(['W', 'A', 'Q', 'Y', 'Х'])),
+                ("00000409", 0x0409, Some(['W', 'A', 'Q', 'Y', '['])),
+            ];
+            let mut had = [std::ptr::null_mut(); 64];
+            // SAFETY: the list has room for the count given.
+            let count = unsafe { GetKeyboardLayoutList(had.len() as i32, had.as_mut_ptr()) };
+            let had = &had[..usize::try_from(count).unwrap_or(0)];
+            for (name, language, glyphs) in layouts {
+                let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                // SAFETY: a NUL-terminated name; the shell is not told, and the layout
+                // is unloaded below unless the player had it.
+                let layout = unsafe { LoadKeyboardLayoutW(wide.as_ptr(), KLF_NOTELLSHELL) };
+                if layout.is_null() {
+                    continue;
+                }
+                for (scan, us) in larp_core::keyboard::PLACES {
+                    // SAFETY: plain query.
+                    let vk = unsafe { MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, layout) };
+                    let Some(vk) = u8::try_from(vk).ok().filter(|vk| *vk != 0) else {
+                        continue;
+                    };
+                    let held = key_states([vk].into_iter(), layout);
+                    let placed = super::super::layout::by_place(&held);
+                    assert_eq!(placed[0].virtual_key, us, "{name}: key {vk:#x} at scan {scan:#x}");
+                    // The title is still given the key as the host names it.
+                    assert_eq!(held[0].virtual_key, vk);
+                }
+                if let Some(glyphs) = glyphs.filter(|_| layout.addr() & 0xFFFF == language) {
+                    let printed = printed(layout);
+                    let shown = [b'W', b'A', b'Q', b'Y', 0xDB].map(|key| printed.glyph(key));
+                    assert_eq!(shown, glyphs.map(Some), "{name}");
+                }
+                if !had.contains(&layout) {
+                    // SAFETY: a layout this test loaded.
+                    unsafe { UnloadKeyboardLayout(layout) };
+                }
+            }
+        }
+
         #[test]
         fn the_hosts_codes_with_the_extended_fix_tell_the_nav_keys_from_the_numpad() {
-            // SAFETY: plain query.
-            let code = |vk: u8| extended_scan(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) });
+            // SAFETY: plain queries (this thread's layout).
+            let code = |vk: u8| {
+                extended_scan(vk, unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, GetKeyboardLayout(0)) })
+            };
             for vk in EXTENDED_KEYS {
                 assert_eq!(code(vk) >> 8, 0xE0, "vk {vk:#x}: {:#x}", code(vk));
             }

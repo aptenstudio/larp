@@ -31,23 +31,25 @@ use super::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlsMode {
+    /// `auto`: the stand-in pad from the keys until a controller is used.
     Auto,
     Mnk,
     Pad,
     /// `native`: keys and mouse drive the title's own actions
     /// (`crate::controls`), with no stand-in pad; mouse capture and the
     /// mouse camera as in `mnk`. Where the native controls cannot install
-    /// (another build), it is `mnk`.
+    /// (another build), it is `mnk`. The default.
     Native,
 }
 
-/// The mode a `LARP_CONTROLS` value names (any case, spaces around ignored).
+/// The mode a `LARP_CONTROLS` value names (any case, spaces around ignored);
+/// unset, blank or not a mode: `native`, the default.
 pub fn parse_controls_mode(v: &str) -> ControlsMode {
     match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => ControlsMode::Auto,
         "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
         "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-        "native" => ControlsMode::Native,
-        _ => ControlsMode::Auto,
+        _ => ControlsMode::Native,
     }
 }
 
@@ -6227,8 +6229,9 @@ mod tests {
     }
 
     #[test]
-    fn native_is_its_own_controls_mode_and_the_others_parse_as_before() {
+    fn native_is_the_default_controls_mode_and_the_others_parse_as_before() {
         assert_eq!(parse_controls_mode(" Native "), ControlsMode::Native);
+        assert_eq!(parse_controls_mode(" AUTO "), ControlsMode::Auto);
         // Asked for but not in, it is `mnk`; no other mode changes.
         assert_eq!(effective(ControlsMode::Native, false), ControlsMode::Mnk);
         assert_eq!(effective(ControlsMode::Native, true), ControlsMode::Native);
@@ -6239,8 +6242,9 @@ mod tests {
         assert_eq!(parse_controls_mode("mnk"), ControlsMode::Mnk);
         assert_eq!(parse_controls_mode("KBM"), ControlsMode::Mnk);
         assert_eq!(parse_controls_mode("gamepad"), ControlsMode::Pad);
-        assert_eq!(parse_controls_mode(""), ControlsMode::Auto);
-        assert_eq!(parse_controls_mode("direct"), ControlsMode::Auto);
+        // Unset, blank or a typo: the default.
+        assert_eq!(parse_controls_mode(""), ControlsMode::Native);
+        assert_eq!(parse_controls_mode("direct"), ControlsMode::Native);
     }
 
     #[cfg(windows)]

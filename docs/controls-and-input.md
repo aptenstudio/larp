@@ -2,7 +2,9 @@
 
 ---
 
-## 1. Mouse & Keyboard (`LARP_CONTROLS=auto|mnk|pad|native`)
+## 1. Mouse & Keyboard (`LARP_CONTROLS=native|auto|mnk|pad`)
+
+The default is `native` (below): keys and mouse drive the game's own actions, a controller works beside them, and button prompts follow the last device used. On a game build whose addresses larp does not know, `native` works as `mnk`. `auto` (the stand-in pad from the keys until a controller is used), `mnk` and `pad` are picked under **`F10` → Controls** or with `LARP_CONTROLS`.
 
 Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
@@ -69,14 +71,14 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `LARP_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=auto`, prompts follow the last device you used: key caps after a key, a mouse click or a deliberate mouse movement; PlayStation symbols after a DualSense/DS4; Xbox prompts after another pad. Prompts already on screen (doors, vehicle and quick-time prompts) switch as soon as you change device. With `LARP_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). To force key caps always, set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default) and `LARP_CONTROLS=native` (the default) or `auto`, prompts follow the last device you used: key caps after a key, a mouse click or a deliberate mouse movement; PlayStation symbols after a DualSense/DS4; Xbox prompts after another pad. Prompts already on screen (doors, vehicle and quick-time prompts) switch as soon as you change device. With `LARP_CONTROLS=mnk` or `pad`, `auto` is chosen once at start (key caps for `mnk` or when no controller is connected). To force key caps always, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
 
 Original exported icon classes follow the live style too, including hint UI that caches a class instead of looking it up again. Consumers that do not execute the UI scripts retain stock Xbox artwork rather than a keyboard-styled snapshot.
 
-### Native Keyboard & Mouse (`LARP_CONTROLS=native`, early)
+### Native Keyboard & Mouse (`LARP_CONTROLS=native`, the default)
 `native` makes keys and mouse buttons drive the title's own control actions directly, depending on what the player is doing (on foot, aiming, in a car, on a bike, in a boat, helicopter or plane), instead of pressing buttons on a pretend controller. The bindings come from truekeys (MIT) and live in **`controls.native.ini`**, next to `controls.ini`. If that file is missing, larp writes the default one there once native controls are on (on a build it does not know, nothing is written). Saved changes apply within a second, apart from `[native]`, which is read at start-up only.
 
 - It works only on a game build whose addresses larp knows. Before changing anything, larp checks every address it would hook. If one does not match, nothing is changed, `logs\play.log` says what failed (search `native controls`), and the keys work as with `mnk`.
@@ -147,7 +149,7 @@ Without extra files, `larp.exe` reads pads through **XInput**, which only sees X
 4. As with the DualSense, close Steam (Steam Input) and remappers such as DS4Windows / BetterJoy, so the pad isn't seen twice.
 
 Notes:
-- **Button prompts follow the last device used** with `LARP_CONTROLS=auto`. A pad read through SDL cannot say it is a PlayStation pad, so it gets Xbox prompts unless a PlayStation pad was seen over HID at start; force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'playstation'`. With `LARP_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
+- **Button prompts follow the last device used** with `LARP_CONTROLS=native` (the default) or `auto`. A pad read through SDL cannot say it is a PlayStation pad, so it gets Xbox prompts unless a PlayStation pad was seen over HID at start; force the style you want in `launch.ps1`: `$env:LARP_PROMPTS = 'playstation'`. With `LARP_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
 - **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
 

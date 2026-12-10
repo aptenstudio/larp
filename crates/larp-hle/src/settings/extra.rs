@@ -56,10 +56,10 @@ pub(super) const STARTS: &[Start] = &[
         key: "controls",
         store: Store::Menu,
         values: &[
+            ("native", "look.controls.native"),
             ("auto", "menu.choice.auto"),
             ("mnk", "look.controls.mnk"),
             ("pad", "look.controls.pad"),
-            ("native", "look.controls.native"),
         ],
         first: Some("LARP_CONTROLS"),
     },

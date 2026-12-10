@@ -161,9 +161,7 @@ pub fn run(
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        let live = asked == PromptsAsked::Auto
-            && larp_hle::modules::gameinput::mouse::controls_mode()
-                == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let live = follows_last_input(asked, larp_hle::modules::gameinput::mouse::controls_mode());
         let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
             Some((
                 vec![Style::KeyCaps, Style::PlayStation],
@@ -869,6 +867,16 @@ fn follow_last_input(
     }
 }
 
+/// Whether the prompts follow the last device used: `LARP_PROMPTS=auto` with
+/// the controls taking keys and a controller at once (`auto`, `native`).
+fn follows_last_input(
+    asked: PromptsAsked,
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+) -> bool {
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+    asked == PromptsAsked::Auto && matches!(mode, ControlsMode::Auto | ControlsMode::Native)
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -902,12 +910,25 @@ fn wants_native_keys(
 #[cfg(test)]
 mod prompt_style_tests {
     use super::{
-        PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked, wants_native_keys,
+        PromptsAsked, follow_last_input, follows_last_input, pick_prompt_style, prompts_asked,
+        wants_native_keys,
     };
     use larp_hle::modules::gameinput::LastInput;
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
+
+    #[test]
+    fn prompts_follow_the_last_device_under_the_default_native_controls_too() {
+        for mode in [ControlsMode::Native, ControlsMode::Auto] {
+            assert!(follows_last_input(PromptsAsked::Auto, mode), "{mode:?}");
+            assert!(!follows_last_input(PromptsAsked::Xbox, mode), "{mode:?}");
+            assert!(!follows_last_input(PromptsAsked::Forced(Style::KeyCaps), mode), "{mode:?}");
+        }
+        for mode in [ControlsMode::Mnk, ControlsMode::Pad] {
+            assert!(!follows_last_input(PromptsAsked::Auto, mode), "{mode:?}");
+        }
+    }
 
     #[test]
     fn prompts_variable_maps_each_word_to_its_style() {
@@ -1028,6 +1049,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
+            "auto" => Some("auto"),
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
             "native" => Some("native"),

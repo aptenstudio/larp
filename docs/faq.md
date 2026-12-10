@@ -63,7 +63,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ---
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
-Both work at the same time by default: press a controller button or move the mouse.
+Both work at the same time by default: press a controller button or move the mouse. Keys and mouse drive the game's own actions (`native`, bindings in `controls.native.ini`); `auto` (keys press a stand-in controller) is still available.
 
 - **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
 - **Mouse camera:** the mouse moves the camera directly. Set `LARP_MOUSE_CAMERA=stick` to emulate the right stick instead.

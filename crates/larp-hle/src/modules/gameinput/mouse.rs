@@ -3108,7 +3108,7 @@ pub fn handle_window_message(
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // and '[' / ']' adjust look sensitivity live (not in native: the indicators there).
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
@@ -3140,7 +3140,8 @@ pub fn handle_window_message(
                     let next = crate::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
-                } else if owns_capture(target) {
+                } else if owns_capture(target) && effective_mode() != ControlsMode::Native {
+                    // `native` binds the brackets (the indicators): sensitivity is in F10 there.
                     if wparam == 0xDB /* '[' */ {
                         let next = adjust_sensitivity(1.0 / 1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity decreased");
@@ -3724,18 +3725,17 @@ pub(super) fn native_poll(pad: &mut PadState, aiming: bool) {
 /// Keys larp itself handles in every keyboard mode (`handle_window_message`
 /// and the poll): F5 force on foot, F6 capture, F7 first person (and the
 /// diagnostics capture), F8 vehicle auto-center (and diagnostics), F9 the
-/// performance panel, F10 larp's menu, `[` / `]` sensitivity, Alt (Alt+Enter,
-/// Alt+Tab; `right_stick_mouse` in `mnk`). A native bindings file must not
-/// bind them.
-pub const RESERVED_KEYS: [(u16, &str); 11] = [
+/// performance panel, F10 larp's menu, Alt (Alt+Enter, Alt+Tab;
+/// `right_stick_mouse` in `mnk`). A native bindings file must not bind them.
+/// `[` / `]` step the sensitivity outside `native` only: there they are the
+/// indicators.
+pub const RESERVED_KEYS: [(u16, &str); 9] = [
     (0x74, "F5"),
     (0x75, "F6"),
     (0x76, "F7"),
     (0x77, "F8"),
     (0x78, "F9"),
     (0x79, "F10"),
-    (0xDB, "["),
-    (0xDD, "]"),
     (0x12, "Alt"),
     (0xA4, "LAlt"),
     (0xA5, "RAlt"),

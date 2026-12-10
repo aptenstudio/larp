@@ -400,10 +400,10 @@ mod tests {
         let (bad, _) = Config::parse("[foot]
 F8 = JUMP
 [native]
-LBracket = PHONE
+F9 = PHONE
 ");
         assert!(bad.sections[0].binds.iter().any(|(k, _)| RESERVED_KEYS.iter().any(|r| r.0 == *k)));
-        assert!(bad.keybind.iter().any(|(_, k)| *k == 0xDB));
+        assert!(bad.keybind.iter().any(|(_, k)| *k == 0x78));
     }
 
     #[test]

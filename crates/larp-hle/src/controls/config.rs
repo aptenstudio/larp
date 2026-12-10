@@ -183,6 +183,11 @@ pub struct Config {
     /// `keep_pad = on`: a `[native]` action keeps the mapping its controller
     /// button prompt is drawn from (`super::bind_plan`). Read at start-up only.
     pub keep_pad: bool,
+    /// `pad_turn` (off, on, slow) and `pad_turn_except` (action names): a
+    /// controller in use gets the `[native]` actions (`super::bind`). Read
+    /// at start-up only.
+    pub pad_turn: super::bind::PadTurn,
+    pub pad_turn_except: Vec<String>,
     /// `trace_reads = on`: log the actions the title reads as non-zero
     /// (`super::trace`). Applied again when the file is reloaded.
     pub trace_reads: bool,
@@ -209,6 +214,8 @@ impl Default for Config {
             ignored: Vec::new(),
             elsewhere: Vec::new(),
             keep_pad: false,
+            pad_turn: super::bind::PadTurn::On,
+            pad_turn_except: Vec::new(),
             trace_reads: false,
         }
     }

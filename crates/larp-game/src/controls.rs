@@ -166,6 +166,15 @@ pub struct Controls {
     pub source_lookup_calls: [Site; 12],
     pub source_lookup_walk: [u32; 2],
     pub source_lookup_walk_after: [Prologue; 2],
+    /// The title's "mappings changed" byte. Its control update clears the
+    /// byte (`mappings_changed_clear`: the whole function, so its bytes
+    /// pin the address) and then makes the call that applies its own
+    /// queued control changes and sets the byte when one changed a mapping
+    /// (`mappings_changed_call`). While the byte is set the title files its
+    /// prompts under their actions' sources again.
+    pub mappings_changed: u32,
+    pub mappings_changed_clear: Prologue,
+    pub mappings_changed_call: Site,
     pub pad_sources: PadSources,
     /// Mappings outside the action table that belong with an action: by
     /// binding id, the action whose native key they go to.
@@ -353,6 +362,13 @@ pub const SERIES_MASTER: Controls = Controls {
         ],
         SOURCE_LOOKUP,
     ),
+    mappings_changed: 0x0AB7_B151,
+    // mov byte [rip+0x089484CA], 0; ret
+    mappings_changed_clear: Prologue {
+        at: 0x0223_2C80,
+        bytes: &[0xc6, 0x05, 0xca, 0x84, 0x94, 0x08, 0x00, 0xc3],
+    },
+    mappings_changed_call: call(0x0223_3011, 0x01C8_2210),
     source_lookup_walk: [0x001D_688A, 0x001D_694B],
     // mov eax, [rsp+0x34]; mov r8, [r12]: the walk reads the mapping slot after the lookup.
     source_lookup_walk_after: [
@@ -559,12 +575,16 @@ impl Controls {
                 .iter()
                 .map(|&s| ("source lookup", s)),
         );
+        v.push((
+            "control update (mapping changes)",
+            self.mappings_changed_call,
+        ));
         v
     }
 
     /// Every function the controls call, by name, and the code around two
     /// hooked calls whose registers the hooks read or change.
-    pub fn prologues(&self) -> [(&'static str, Prologue); 13] {
+    pub fn prologues(&self) -> [(&'static str, Prologue); 14] {
         [
             ("resolve action", self.resolve_action),
             ("gameplay pad of ped", self.gameplay_pad_of_ped),
@@ -579,6 +599,7 @@ impl Controls {
             ("right stick arguments", self.right_stick_args),
             ("mapping walk slot read", self.source_lookup_walk_after[0]),
             ("mapping walk slot read", self.source_lookup_walk_after[1]),
+            ("mappings-changed clear", self.mappings_changed_clear),
         ]
     }
 
@@ -652,6 +673,23 @@ impl Controls {
             bad.push(format!(
                 "input mapper's rebind flag at {:#x}: outside the image",
                 self.mapper as usize + self.layout.mapper_rebinding
+            ));
+        }
+        // The clear is `mov byte [rip+disp], 0; ret`: its operand is the byte.
+        let clear = self.mappings_changed_clear;
+        let operand = clear.bytes.get(2..6).map(|d| {
+            i64::from(clear.at) + 7 + i64::from(i32::from_le_bytes([d[0], d[1], d[2], d[3]]))
+        });
+        if operand != Some(i64::from(self.mappings_changed)) {
+            bad.push(format!(
+                "mappings-changed byte at {:#x}: not what its clear at {:#x} writes",
+                self.mappings_changed, clear.at
+            ));
+        }
+        if self.mappings_changed as usize >= image.len() {
+            bad.push(format!(
+                "mappings-changed byte at {:#x}: outside the image",
+                self.mappings_changed
             ));
         }
         for &w in &self.source_lookup_walk {

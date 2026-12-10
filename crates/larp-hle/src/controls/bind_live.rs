@@ -8,6 +8,9 @@
 //! contributors, github.com/FiveNine/truekeys @ af58f67). The licence is in
 //! `super::super`. larp's own: the class and memory checks.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use larp_loader::callhook::FullRegs;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
@@ -18,6 +21,29 @@ use super::super::state::{LiveTitle, Title};
 use super::super::tick::Refusal;
 use super::super::weapons::{LiveMem, Mem};
 use super::{KeyEvent, Mapper};
+
+/// A list was swapped since the title last heard of it, and where its
+/// mappings-changed byte is (0: the hook is not in).
+static CHANGED: AtomicBool = AtomicBool::new(false);
+static CHANGED_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the title's mappings-changed byte is, once, before the hook goes in.
+pub fn set_changed_hook(at: usize) {
+    CHANGED_AT.store(at, Ordering::Release);
+}
+
+/// Sets the title's mappings-changed byte if a pass asked for it: at the
+/// control update's own call that sets it, after the update's clear of it.
+///
+/// # Safety
+/// Called by that call's thunk, on the thread of the title's control update.
+pub unsafe extern "C" fn changed_before(_regs: *mut FullRegs) {
+    let at = CHANGED_AT.load(Ordering::Acquire);
+    if at != 0 && CHANGED.swap(false, Ordering::AcqRel) {
+        // SAFETY: the verified build's byte, written where the title writes it.
+        unsafe { (at as *mut u8).write(1) };
+    }
+}
 
 impl Mapper for LiveTitle {
     fn layout(&mut self) -> Result<(), Refusal> {
@@ -117,6 +143,10 @@ impl Mapper for LiveTitle {
         let f: unsafe extern "system" fn(usize) = self.call(self.table.mark_routing_dirty.at);
         // SAFETY: the verified build's routing flag, on its mapper.
         unsafe { f(self.base + self.table.mapper as usize) }
+    }
+
+    fn sources_changed(&mut self) {
+        CHANGED.store(true, Ordering::Release);
     }
 }
 

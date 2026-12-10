@@ -21,6 +21,8 @@ struct Synth {
     keyboard: u8,
     attached: Vec<u8>,
     dirty: usize,
+    /// Times the title was told a mapping's sources changed.
+    told: usize,
     unusable: bool,
     allocs: usize,
     /// Writes the title makes while the pass allocates (as if it ran meanwhile).
@@ -37,6 +39,7 @@ impl Synth {
             keyboard: 3,
             attached: Vec::new(),
             dirty: 0,
+            told: 0,
             unusable: false,
             allocs: 0,
             on_alloc: Vec::new(),
@@ -181,6 +184,9 @@ impl Mapper for Synth {
     }
     fn mark_dirty(&mut self) {
         self.dirty += 1;
+    }
+    fn sources_changed(&mut self) {
+        self.told += 1;
     }
 }
 
@@ -545,6 +551,31 @@ fn a_hidden_mapping_is_looked_at_once_per_list_and_never_one_of_ours() {
 }
 
 #[test]
+fn a_hidden_write_before_an_unreadable_mapping_is_still_told() {
+    let mut s = Synth::new();
+    let ps = table().pad_sources;
+    let up = s.list(&[[ps.up, NONE, 7]]);
+    let m_up = s.mapping(0, up, 5);
+    // A caught mapping whose list pointer has no memory behind it.
+    let m_bad = s.mapping(0, HEAP + 0x10_0000, 6);
+    let a = s.owner(&[m_up, m_bad]);
+    let p = Plan {
+        pad_turn: PadTurn::On,
+        ..plan(&[], &[])
+    };
+    let mut b = Binder::new();
+    b.pass(&mut s, &p, table(), 0, |out| {
+        out[0] = (m_up, a);
+        out[1] = (m_bad, a);
+        2
+    });
+    assert_eq!(s.entries(m_up), [[0x26, NONE, 7]]);
+    assert!(b.notes().contains(&Note::PassSkipped));
+    // The routing and the title's prompts hear of the one that was written.
+    assert_eq!((s.dirty, s.told), (1, 1));
+}
+
+#[test]
 fn a_mapping_no_longer_its_actions_is_never_written() {
     let ps = table().pad_sources;
     let p = plan(&[("JUMP", "Space")], &["JUMP"]);
@@ -668,3 +699,6 @@ fn a_key_event_is_the_code_on_the_device_down_or_up() {
 
 #[path = "bind_keep_tests.rs"]
 mod keep;
+
+#[path = "bind_turn_tests.rs"]
+mod turn;

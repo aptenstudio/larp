@@ -76,13 +76,29 @@ fn sites_are_distinct_and_counted_as_the_hooks_need() {
     at.sort_unstable();
     at.dedup();
     assert_eq!(at.len(), sites.len());
-    // 7 row reads, 39 + 2 + 1 pressed-bit reads, 18 pad writes, 12 lookups.
-    assert_eq!(sites.len(), 7 + 42 + 18 + 12);
+    // 7 row reads, 39 + 2 + 1 pressed-bit reads, 18 pad writes, 12 lookups,
+    // the control update's mapping-changes call.
+    assert_eq!(sites.len(), 7 + 42 + 18 + 12 + 1);
     assert!(
         c.source_lookup_walk
             .iter()
             .all(|w| c.source_lookup_calls.iter().any(|s| s.at == *w))
     );
+}
+
+#[test]
+fn the_mappings_changed_byte_is_the_one_its_clear_writes() {
+    let c = &SERIES_MASTER;
+    let image = synthetic(c);
+    assert!(c.verify(&image).is_empty());
+    // A table whose byte is not the clear's operand is refused.
+    let moved = Controls {
+        mappings_changed: c.mappings_changed + 1,
+        ..*c
+    };
+    let bad = moved.verify(&image);
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(bad[0].contains("mappings-changed byte"), "{bad:?}");
 }
 
 #[test]

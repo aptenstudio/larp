@@ -55,6 +55,18 @@ pub enum Note {
     ListsFull,
     /// A read of the title's mapper failed: the rest of the pass was skipped.
     PassSkipped,
+    /// The bound mappings changed hands: `n` to a controller (`pad`: back
+    /// on the title's lists) or to the keys (on ours again).
+    Turn {
+        pad: bool,
+        n: u16,
+    },
+    /// `pad_turn = slow`: the `at`-th bound mapping, of action `id`
+    /// (`u16::MAX`: a hidden mapping), went back on the title's list.
+    TurnStep {
+        at: u16,
+        id: u16,
+    },
     // Weapon slots (`weapon:` targets, `super::weapons`):
     /// The slots changed: the items on keys 2 to 9 (each count at most 15).
     WeaponSlots([u8; 8]),

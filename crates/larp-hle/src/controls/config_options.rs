@@ -2,9 +2,11 @@
 //! `config.rs`; ported from truekeys, crates/controls/src/config.rs, MIT,
 //! Copyright (c) 2026 the truekeys contributors, github.com/FiveNine/truekeys
 //! @ af58f67; the licence is in `super::super`). larp's additions:
-//! `keep_pad` and `trace_reads` (the module docs of `super::super::bind_plan`
-//! and `super::super::trace` say what they do).
+//! `keep_pad`, `pad_turn`, `pad_turn_except` and `trace_reads` (the module
+//! docs of `super::super::bind`, its `bind_plan` and `super::super::trace`
+//! say what they do).
 
+use super::super::bind::PadTurn;
 use super::super::keys::key_code;
 use super::{CameraMode, Config, IGNORED_OPTIONS, action_name};
 
@@ -48,6 +50,17 @@ impl Config {
                     .ok_or_else(|| format!("{key}: expected 0-200"))?
             }
             "keep_pad" => self.keep_pad = on_off()?,
+            "pad_turn" => {
+                self.pad_turn = match value.to_ascii_lowercase().as_str() {
+                    "off" => PadTurn::Off,
+                    "on" => PadTurn::On,
+                    "slow" => PadTurn::Slow,
+                    _ => return Err(format!("pad_turn: expected off, on or slow, not {value}")),
+                }
+            }
+            "pad_turn_except" => {
+                self.pad_turn_except = value.split_whitespace().map(action_name).collect()
+            }
             "trace_reads" => self.trace_reads = on_off()?,
             "map_drag_invert" => self.map_drag_invert = on_off()?,
             "map_wheel_invert" => self.map_wheel_invert = on_off()?,

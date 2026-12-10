@@ -6,7 +6,8 @@
 //! the memory it writes before the first write and refuses cleanly
 //! otherwise, it binds nothing when the keyboard has no device id, it
 //! checks each mapping's class, it keeps no per-action list of lists (the
-//! bindings are fixed from start-up, so nothing is ever put back), and its
+//! bindings are fixed from start-up; a mapping goes back on the title's
+//! list only for a controller's turn, below), and its
 //! state is preallocated (it runs on the title's input thread), every read
 //! of the title's memory is checked (an unreadable one ends the pass), a
 //! mapping is written only while it is still among its action's mappings
@@ -33,6 +34,46 @@
 //! [`OURS_MAX`] lists no more are made and native binding ends as if it
 //! had been refused: [`Binder::live`] turns false, so the stand-in keys
 //! drive the pad again.
+//!
+//! **A controller's turn** (`pad_turn`, on by default: [`PadTurn`]). A
+//! list of ours holds keys only, so a controller loses every action it is
+//! on. With `pad_turn`, while a controller is the device in
+//! use ([`Binder::set_pad_turn`]), each mapping holding a list of ours is
+//! pointed back at the title's list it was made from, and nothing is
+//! bound; when the keys and the mouse are in use again each goes back on
+//! the list of ours it had (none is made again). Either way a mapping is
+//! written only while its action still lists it, it holds the list it is
+//! taken off, and both lists have one length. The title's list is alive
+//! while its mapping is: the title reads it through that mapping, and
+//! frees its lists only with the mappings on them.
+//!
+//! *The prompts.* The title files each on-screen prompt under the sources
+//! of its actions' mappings (0x97CC80, read from the lists as they are
+//! then) and takes a freed prompt out from under the sources the lists
+//! hold at that moment (0x1994340). A list swapped in between leaves the
+//! freed prompt filed under the old source, and the title's per-frame
+//! prompt job (0x6F9820) then reads freed memory: the crash a second or
+//! two after a hand-over, or on the press that ends a prompt. The title
+//! has the same need when it changes mappings itself, and meets it with a
+//! byte it sets in its control update (`mappings_changed`), on which the
+//! prompt manager files every prompt again (0x97C340 -> 0x56E1B90). So
+//! with `pad_turn` a pass that wrote a list asks for that byte
+//! ([`Mapper::sources_changed`]); it is set from a hook on the control
+//! update's own call, after the update's clear of it, where the title
+//! sets it. A prompt freed between the write and that update (the next
+//! one the title runs; how the two are ordered in its frame was not read)
+//! is still filed wrongly; no crash has been seen in play since the
+//! title is told, but that window is why `pad_turn = off` remains. `slow`
+//! hands one mapping over a pass and names each (the step holds the next
+//! pass until the log has the earlier ones, so the last named before a
+//! crash is the last written or the one before it), and
+//! `pad_turn_except` leaves the named actions on their keys.
+//!
+//! During a controller's turn the walk
+//! catches every mapping back on a watched controller source; those are
+//! dropped each pass (kept, they would fill `srclookup`'s buffer and push
+//! out real hidden mappings), and the keys' turn marks the routing so the
+//! walk catches the hidden ones again.
 //!
 //! **Hidden mappings.** Some inputs are held by mappings the `[native]`
 //! actions do not reach (the weapon wheel's own context, the vehicle menu
@@ -121,6 +162,9 @@ pub trait Mapper {
     fn attach(&mut self, id: u8);
     /// Tells the mapper its routing changed.
     fn mark_dirty(&mut self);
+    /// Tells the title a mapping's sources changed, as it tells itself
+    /// when it changes one: its prompts are filed under them.
+    fn sources_changed(&mut self);
 }
 
 /// What one mapping's rebind came to.
@@ -130,6 +174,19 @@ enum Done {
     Skipped,
     /// Nothing more is written (refused, or no room to remember lists).
     Stop,
+}
+
+/// A mapping a list of ours went on, and the title's list it came off.
+#[derive(Clone, Copy)]
+struct Lent {
+    map: usize,
+    action: usize,
+    ours: usize,
+    theirs: usize,
+    /// The `[native]` action's id (`u16::MAX`: a hidden mapping).
+    id: u16,
+    /// keep_pad: written only while not its action's first mapping.
+    not_first: bool,
 }
 
 /// The pass's state between passes (preallocated: the title's thread never allocates).
@@ -143,6 +200,17 @@ pub struct Binder {
     bound_any: bool,
     /// Lists of ours, sorted.
     ours: Vec<usize>,
+    /// Each list of ours with its mapping, for a controller's turn.
+    lent: Vec<Lent>,
+    /// A controller has the `[native]` actions, and whether the mappings
+    /// were all gone over since that last changed.
+    pad_turn: bool,
+    turned: bool,
+    /// The next of `lent` the turn under way looks at.
+    turn_at: usize,
+    /// Caught mappings were dropped in a controller's turn: the keys' turn
+    /// has the walk catch them again.
+    recatch: bool,
     /// [`OURS_MAX`] lists made: native binding is over.
     full: bool,
     seen: Vec<(usize, usize)>,
@@ -163,6 +231,11 @@ impl Binder {
             kb: None,
             bound_any: false,
             ours: Vec::with_capacity(OURS_MAX),
+            lent: Vec::with_capacity(OURS_MAX),
+            pad_turn: false,
+            turned: true,
+            turn_at: 0,
+            recatch: false,
             full: false,
             seen: Vec::with_capacity(SEEN_MAX),
             bound: [0; MAX_ACTIONS / 64],
@@ -193,6 +266,18 @@ impl Binder {
     /// Whether a pass is due at `now` (ms).
     pub fn due(&self, now: u64) -> bool {
         now >= self.next_ms && !self.refused && !self.full
+    }
+
+    /// Whose turn the bound mappings are from the next pass on (due at
+    /// once when this changes): a controller's (`pad`: the title's own
+    /// lists) or the keys' (ours).
+    pub fn set_pad_turn(&mut self, pad: bool) {
+        if self.pad_turn != pad {
+            self.pad_turn = pad;
+            self.turned = false;
+            self.turn_at = 0;
+            self.next_ms = 0;
+        }
     }
 
     /// What the last pass tells the log.
@@ -244,6 +329,37 @@ impl Binder {
             self.checked = true;
         }
         let l = &table.layout;
+        if !self.turned {
+            let slow = self.pad_turn && plan.pad_turn == PadTurn::Slow;
+            let (n, done) = self.turn(m, l, plan, slow);
+            if n > 0 || (!self.pad_turn && self.recatch) {
+                m.mark_dirty();
+            }
+            if n > 0 {
+                m.sources_changed();
+            }
+            if !self.pad_turn {
+                self.recatch = false;
+            }
+            if n > 0 && !slow {
+                self.note(Note::Turn {
+                    pad: self.pad_turn,
+                    n,
+                });
+            }
+            match done {
+                Ok(all) => self.turned = all,
+                Err(Unreadable) => {
+                    self.note(Note::PassSkipped);
+                    return;
+                }
+            }
+        }
+        if self.pad_turn {
+            let mut caught = [(0usize, 0usize); HIDDEN_MAX];
+            self.recatch |= take(&mut caught) > 0;
+            return;
+        }
         let (mut fresh, mut again, mut changed) = (0u16, 0u16, false);
         let mut skipped = false;
         'binds: for &(id, want) in &plan.binds {
@@ -313,9 +429,9 @@ impl Binder {
             }
         }
         if !self.refused && !self.full && !skipped {
-            match self.hidden(m, plan, table, take) {
-                Ok(c) => changed |= c,
-                Err(Unreadable) => skipped = true,
+            // What it wrote before an unreadable mapping still counts.
+            if self.hidden(m, plan, table, take, &mut changed).is_err() {
+                skipped = true;
             }
         }
         if skipped {
@@ -323,24 +439,64 @@ impl Binder {
         }
         if changed {
             m.mark_dirty();
+            // Off: as before (lists are written at start-up and when the
+            // title rebuilds, not in the middle of play).
+            if plan.pad_turn != PadTurn::Off {
+                m.sources_changed();
+            }
         }
         if fresh + again > 0 {
             self.note(Note::Bound { fresh, again });
         }
     }
 
-    /// The hidden mappings caught since the last pass.
+    /// Hands the mappings holding a list of ours back to the title's list
+    /// (a controller's turn; not those of `pad_turn_except`'s actions), or
+    /// the other way (the keys'), from where the last pass of this turn
+    /// stopped. With `one`, stops after the first written and notes it.
+    /// How many were written, and whether all were gone over.
+    fn turn<M: Mapper>(&mut self, m: &mut M, l: &Layout, plan: &Plan, one: bool) -> (u16, R<bool>) {
+        let mut n = 0;
+        while let Some(&lent) = self.lent.get(self.turn_at) {
+            let (from, to) = if self.pad_turn {
+                (lent.ours, lent.theirs)
+            } else {
+                (lent.theirs, lent.ours)
+            };
+            let kept = self.pad_turn && plan.turn_except.contains(&usize::from(lent.id));
+            let written = !kept
+                && match swap(m, l, &lent, from, to) {
+                    Ok(w) => w,
+                    Err(Unreadable) => return (n, Err(Unreadable)),
+                };
+            self.turn_at += 1;
+            if written {
+                n += 1;
+                if one {
+                    self.note(Note::TurnStep {
+                        at: (self.turn_at - 1) as u16,
+                        id: lent.id,
+                    });
+                    break;
+                }
+            }
+        }
+        (n, Ok(self.turn_at >= self.lent.len()))
+    }
+
+    /// The hidden mappings caught since the last pass; `changed` is set
+    /// once one is written (also when a later one cannot be read).
     fn hidden<M: Mapper>(
         &mut self,
         m: &mut M,
         plan: &Plan,
         table: &Controls,
         take: impl FnOnce(&mut [Caught; HIDDEN_MAX]) -> usize,
-    ) -> R<bool> {
+        changed: &mut bool,
+    ) -> R<()> {
         let l = &table.layout;
         let mut caught = [(0usize, 0usize); HIDDEN_MAX];
         let n = take(&mut caught).min(HIDDEN_MAX);
-        let mut changed = false;
         for &(map, action) in &caught[..n] {
             let Some((binding, cur)) = hidden_head(m, l, map, action)? else {
                 continue;
@@ -371,12 +527,12 @@ impl Binder {
                 },
             });
             match done {
-                Done::Written => changed = true,
+                Done::Written => *changed = true,
                 Done::Skipped => {}
                 Done::Stop => break,
             }
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// Whether mapping `map` could take the key now, or holds a list of
@@ -522,6 +678,16 @@ impl Binder {
         if let Err(at) = self.ours.binary_search(&list) {
             self.ours.insert(at, list);
         }
+        if self.lent.len() < OURS_MAX {
+            self.lent.push(Lent {
+                map,
+                action,
+                ours: list,
+                theirs: cur,
+                id: id.map_or(u16::MAX, |i| i as u16),
+                not_first,
+            });
+        }
         self.bound_any = true;
         Ok(Done::Written)
     }
@@ -533,6 +699,31 @@ fn read_u32<M: Mapper>(m: &mut M, at: usize) -> R<u32> {
 
 fn read_ptr<M: Mapper>(m: &mut M, at: usize) -> R<usize> {
     m.read_ptr(at).ok_or(Unreadable)
+}
+
+/// Points `lent`'s mapping from list `from` to list `to` (one is ours, made
+/// from the other), if its action still lists it (with keep_pad not as its
+/// first), it is of a mapping class, it holds `from`, and both lists have
+/// one length (the mapping's per-source state was sized for it).
+fn swap<M: Mapper>(m: &mut M, l: &Layout, lent: &Lent, from: usize, to: usize) -> R<bool> {
+    let map = lent.map;
+    match held_by(m, l, lent.action, map)? {
+        Some(at) if !(lent.not_first && at == 0) => {}
+        _ => return Ok(false),
+    }
+    let vtable = read_ptr(m, map)?;
+    if !m.mapping_class(vtable) || read_ptr(m, map + l.mapping_sources)? != from {
+        return Ok(false);
+    }
+    if read_u32(m, from + l.list_count)? != read_u32(m, to + l.list_count)? {
+        return Ok(false);
+    }
+    // SAFETY: the source-list slot of a mapping its action still lists
+    // (checked just above, on the thread and under the lock the title
+    // frees mappings on); `to` is a list of ours (never freed) or the
+    // title's list this mapping was made on (alive while the mapping is).
+    unsafe { m.write_ptr(map + l.mapping_sources, to) };
+    Ok(true)
 }
 
 /// Where `action`, if it is one of the mapper's action objects, lists `map`
@@ -648,10 +839,11 @@ pub fn key_event(dev: u8, code: u16, down: bool, l: &Layout) -> KeyEvent {
 
 #[path = "bind_plan.rs"]
 mod plan;
-pub use plan::{Plan, Want};
+pub use plan::{PadTurn, Plan, Want};
 
 #[path = "bind_live.rs"]
 mod live;
+pub use live::{changed_before, set_changed_hook};
 
 #[cfg(test)]
 #[path = "bind_tests.rs"]

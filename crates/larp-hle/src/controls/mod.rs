@@ -128,7 +128,17 @@ fn on_frame() {
     // update (where truekeys runs it too), between two of the mapper's own
     // frames; from the watcher thread it would race the title's updates of
     // the same mappings, and the event queue it feeds.
-    if step.binder.due(now) {
+    // pad_turn (on by default): a controller in use gets the bound
+    // mappings; otherwise the keys keep them, as before.
+    if step.plan.pad_turn != bind::PadTurn::Off {
+        step.binder
+            .set_pad_turn(crate::modules::gameinput::pad_turn());
+    }
+    // pad_turn = slow: a step is written only once the log has the earlier
+    // ones (the watcher drained the notes), so the last step named before a
+    // crash is the last written, or the one before it.
+    let held = step.plan.pad_turn == bind::PadTurn::Slow && notes::pending();
+    if step.binder.due(now) && !held {
         let table = step.title.table;
         step.binder
             .pass(&mut step.title, &step.plan, table, now, srclookup::take);
@@ -205,6 +215,8 @@ mod notes {
             Note::MenuMouse(on) => (21, u64::from(on)),
             Note::PassSkipped => (22, 0),
             Note::PadReplaced(id) => (23, u64::from(id)),
+            Note::Turn { pad, n } => (25, u64::from(n) | u64::from(pad) << 16),
+            Note::TurnStep { at, id } => (26, u64::from(at) | u64::from(id) << 16),
             Note::EquipSlots { slots, n } => (
                 24,
                 slots
@@ -262,6 +274,14 @@ mod notes {
             21 => Note::MenuMouse(p != 0),
             22 => Note::PassSkipped,
             23 => Note::PadReplaced(p as u16),
+            25 => Note::Turn {
+                pad: p >> 16 & 1 != 0,
+                n: p as u16,
+            },
+            26 => Note::TurnStep {
+                at: p as u16,
+                id: (p >> 16) as u16,
+            },
             24 => Note::EquipSlots {
                 slots: std::array::from_fn(|i| (p >> (8 * (i + 1))) as u8),
                 n: p as u8,
@@ -277,6 +297,11 @@ mod notes {
         }
         RING[head % RING.len()].store(encode(n), Ordering::Relaxed);
         HEAD.store(head.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Notes the watcher has not logged yet.
+    pub fn pending() -> bool {
+        HEAD.load(Ordering::Acquire) != TAIL.load(Ordering::Acquire)
     }
 
     pub fn drain(mut f: impl FnMut(Note)) {
@@ -346,6 +371,13 @@ mod tests {
             },
             Note::ListsFull,
             Note::PassSkipped,
+            Note::Turn { pad: true, n: 481 },
+            Note::Turn { pad: false, n: 2 },
+            Note::TurnStep { at: 484, id: 0x3fe },
+            Note::TurnStep {
+                at: 0,
+                id: u16::MAX,
+            },
             Note::WeaponSlots([2, 1, 0, 15, 3, 0, 0, 1]),
             Note::Equip {
                 key: 5,

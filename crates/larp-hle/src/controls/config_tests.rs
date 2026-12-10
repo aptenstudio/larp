@@ -367,3 +367,26 @@ fn keep_pad_and_trace_reads_are_options_off_by_default() {
     // Neither is a tool option set aside, nor a mouse key listed elsewhere.
     assert!(cfg.ignored.is_empty() && cfg.elsewhere.is_empty());
 }
+
+#[test]
+fn pad_turn_is_on_by_default_and_names_the_actions_it_leaves() {
+    use super::super::bind::PadTurn;
+    let (cfg, notes) = Config::parse("[options]\n");
+    assert!(notes.is_empty());
+    assert!(cfg.pad_turn == PadTurn::On && cfg.pad_turn_except.is_empty());
+    let (cfg, notes) =
+        Config::parse("[options]\npad_turn = Slow\npad_turn_except = JUMP INPUT_SPRINT\n");
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(cfg.pad_turn, PadTurn::Slow);
+    assert_eq!(cfg.pad_turn_except, ["JUMP", "SPRINT"]);
+    let (cfg, notes) = Config::parse("[options]\npad_turn = maybe\n");
+    assert_eq!(
+        notes,
+        ["line 2: pad_turn: expected off, on or slow, not maybe"]
+    );
+    assert_eq!(cfg.pad_turn, PadTurn::On);
+    assert_eq!(
+        Config::parse("[options]\npad_turn = OFF\n").0.pad_turn,
+        PadTurn::Off
+    );
+}

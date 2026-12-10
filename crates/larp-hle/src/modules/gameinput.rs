@@ -337,6 +337,28 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// Whether a controller has the turn over keys and mouse now, for the
+/// native controls' bindings (`crate::controls::bind`): one pressed
+/// something lately (as `auto` gives it the keys' place), or was the
+/// device used last.
+pub(crate) fn pad_turn() -> bool {
+    pad_has_turn(!ACTIVITY.maps_keys(mouse::ControlsMode::Auto, false, now()), last_input())
+}
+
+fn pad_has_turn(pressed_lately: bool, last: Option<LastInput>) -> bool {
+    pressed_lately || matches!(last, Some(LastInput::Pad | LastInput::PlayStationPad))
+}
+
+#[cfg(test)]
+#[test]
+fn a_controller_has_the_turn_while_pressed_lately_or_used_last() {
+    use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+    assert!(!pad_has_turn(false, None) && !pad_has_turn(false, Some(KeyboardMouse)));
+    assert!(pad_has_turn(false, Some(Pad)) && pad_has_turn(false, Some(PlayStationPad)));
+    // A key held with the pad in use: the pad keeps it, as in `auto`.
+    assert!(pad_has_turn(true, Some(KeyboardMouse)));
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use larp_game::controls::{Controls, Kind, Site, for_build, joaat};
 use larp_loader::callhook::{self, BeforeFull, Branch};
 
-use super::bind::{Binder, Plan};
+use super::bind::{Binder, PadTurn, Plan};
 use super::config::Config;
 use super::keys::key_name;
 use super::tick::{Loaded, Note, Tick};
@@ -90,6 +90,30 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) -> bool {
             "native controls: keep_pad on: a [native] action keeps its first mapping (its controller              button and prompt) when another of its mappings can take the key; the log names the              actions where it cannot"
         );
     }
+    // pad_turn: read here only, as [native] is. On unless turned off.
+    plan.pad_turn = loaded.cfg.pad_turn;
+    for a in &loaded.cfg.pad_turn_except {
+        match find(a) {
+            Some(id) => plan.turn_except.push(id),
+            None => tracing::warn!(
+                "native controls: pad_turn_except {a}: not in the title's action table (ignored)"
+            ),
+        }
+    }
+    let pad_turn = plan.pad_turn != PadTurn::Off;
+    if pad_turn {
+        tracing::info!(
+            "native controls: pad_turn {:?}: a controller in use gets the [native] actions, except \
+             {} named by pad_turn_except; the title is told of each change, so it files its \
+             prompts under the new buttons",
+            plan.pad_turn,
+            plan.turn_except.len()
+        );
+    } else {
+        tracing::info!(
+            "native controls: pad_turn off: a [native] key replaces its action's controller button"
+        );
+    }
     // The equip check a trace_reads diagnostic reads: optional, on its own.
     let check = table.weapons.equip_check.verify(image);
     trace::set_equip_check(check.is_empty());
@@ -109,7 +133,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) -> bool {
     });
 
     // SAFETY: the caller's promise; every site was just checked.
-    if let Err(e) = unsafe { hook_all(table, base) } {
+    if let Err(e) = unsafe { hook_all(table, base, pad_turn) } {
         *STEP.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::warn!("native controls: {e}; every hook taken out again, {FALLBACK}");
@@ -147,7 +171,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) -> bool {
 ///
 /// # Safety
 /// As [`install`], with `table` verified against the image.
-unsafe fn hook_all(table: &'static Controls, base: usize) -> Result<(), String> {
+unsafe fn hook_all(table: &'static Controls, base: usize, pad_turn: bool) -> Result<(), String> {
     let mut hooks: Vec<(&str, Site, BeforeFull)> = vec![
         (
             "row read (current)",
@@ -199,6 +223,17 @@ unsafe fn hook_all(table: &'static Controls, base: usize) -> Result<(), String> 
             ));
         };
         hooks.push(("mapping walk lookup", site, srclookup::lookup_before));
+    }
+    // pad_turn only: the control update's call that sets the title's
+    // mappings-changed byte, so a list swapped in play is followed by the
+    // title filing its prompts again (`bind`, "The prompts").
+    if pad_turn {
+        super::bind::set_changed_hook(base + table.mappings_changed as usize);
+        hooks.push((
+            "control update (mapping changes)",
+            table.mappings_changed_call,
+            super::bind::changed_before,
+        ));
     }
     let mut done: Vec<(usize, [u8; 5])> = Vec::with_capacity(hooks.len());
     for (what, site, before) in hooks {
@@ -586,6 +621,20 @@ fn log_note(n: Note, name: &impl Fn(u16) -> String) {
         Note::PassSkipped => {
             tracing::debug!("native controls: [native] a mapper read failed; pass skipped")
         }
+        Note::Turn { pad: true, n } => tracing::info!(
+            "native controls: a controller is in use: {n} mapping(s) back on the title's own lists (its buttons drive their actions); routing marked for rebuild"
+        ),
+        Note::Turn { pad: false, n } => tracing::info!(
+            "native controls: keys and mouse are in use: {n} mapping(s) on the [native] keys again; routing marked for rebuild"
+        ),
+        Note::TurnStep { at, id } => tracing::info!(
+            "native controls: pad_turn slow: bound mapping #{at} ({}) is on the title's own list again; routing marked for rebuild",
+            if id == u16::MAX {
+                "a hidden mapping".to_owned()
+            } else {
+                name(id)
+            }
+        ),
         Note::WeaponSlots(n) => tracing::info!(
             "native controls: weapon slots 2-9 hold {} item(s)",
             n.map(|c| c.to_string()).join("/")

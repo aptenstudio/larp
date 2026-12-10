@@ -77,6 +77,20 @@ pub enum Want {
     },
 }
 
+/// `pad_turn` (`[options]`, read at start-up): whether a controller in use
+/// gets the bound mappings back on the title's lists (`super`'s "A
+/// controller's turn"), and how.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PadTurn {
+    /// Never: a `[native]` key keeps its action, and a controller loses it.
+    Off,
+    /// All at once. The default.
+    #[default]
+    On,
+    /// One mapping a pass, each named in the log (which one a crash follows).
+    Slow,
+}
+
 /// The `[native]` bindings, worked out once at start-up.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
@@ -90,6 +104,9 @@ pub struct Plan {
     pub keypad: Vec<(u32, u16)>,
     /// `keep_pad`: an action keeps its first mapping (see the module docs).
     pub keep_pad: bool,
+    /// `pad_turn`, and the actions `pad_turn_except` keeps on their keys.
+    pub pad_turn: PadTurn,
+    pub turn_except: Vec<usize>,
 }
 
 impl Plan {
@@ -189,6 +206,8 @@ impl Plan {
                 .collect(),
             keypad: table.keypad_by_binding.to_vec(),
             keep_pad: false,
+            pad_turn: PadTurn::Off,
+            turn_except: Vec::new(),
         };
         (plan, warn)
     }

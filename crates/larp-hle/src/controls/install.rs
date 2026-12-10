@@ -100,8 +100,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) -> bool {
             ),
         }
     }
-    let pad_turn = plan.pad_turn != PadTurn::Off;
-    if pad_turn {
+    if plan.pad_turn != PadTurn::Off {
         tracing::info!(
             "native controls: pad_turn {:?}: a controller in use gets the [native] actions, except \
              {} named by pad_turn_except; the title is told of each change, so it files its \
@@ -133,7 +132,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) -> bool {
     });
 
     // SAFETY: the caller's promise; every site was just checked.
-    if let Err(e) = unsafe { hook_all(table, base, pad_turn) } {
+    if let Err(e) = unsafe { hook_all(table, base) } {
         *STEP.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::warn!("native controls: {e}; every hook taken out again, {FALLBACK}");
@@ -171,7 +170,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) -> bool {
 ///
 /// # Safety
 /// As [`install`], with `table` verified against the image.
-unsafe fn hook_all(table: &'static Controls, base: usize, pad_turn: bool) -> Result<(), String> {
+unsafe fn hook_all(table: &'static Controls, base: usize) -> Result<(), String> {
     let mut hooks: Vec<(&str, Site, BeforeFull)> = vec![
         (
             "row read (current)",
@@ -224,17 +223,16 @@ unsafe fn hook_all(table: &'static Controls, base: usize, pad_turn: bool) -> Res
         };
         hooks.push(("mapping walk lookup", site, srclookup::lookup_before));
     }
-    // pad_turn only: the control update's call that sets the title's
-    // mappings-changed byte, so a list swapped in play is followed by the
-    // title filing its prompts again (`bind`, "The prompts").
-    if pad_turn {
-        super::bind::set_changed_hook(base + table.mappings_changed as usize);
-        hooks.push((
-            "control update (mapping changes)",
-            table.mappings_changed_call,
-            super::bind::changed_before,
-        ));
-    }
+    // The control update's call that sets the title's mappings-changed
+    // byte, so a list written in play (a hand-over, a hidden mapping) is
+    // followed by the title filing its prompts again (`bind`, "The
+    // prompts"). It does nothing until a pass asks.
+    super::bind::set_changed_hook(base + table.mappings_changed as usize);
+    hooks.push((
+        "control update (mapping changes)",
+        table.mappings_changed_call,
+        super::bind::changed_before,
+    ));
     let mut done: Vec<(usize, [u8; 5])> = Vec::with_capacity(hooks.len());
     for (what, site, before) in hooks {
         let (at, target) = (base + site.at as usize, base + site.target as usize);

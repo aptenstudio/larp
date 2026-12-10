@@ -38,8 +38,8 @@ fn a_controllers_turn_puts_the_titles_lists_back_and_the_keys_take_theirs_again(
     b.pass(&mut s, &p, table(), 0, none);
     let ours = lists(&s, &maps);
     assert!(ours.iter().zip(title).all(|(o, t)| *o != t));
-    // This plan has pad_turn off: a bind tells the title nothing, as before.
-    assert_eq!((s.allocs, s.dirty, s.told), (3, 1, 0));
+    // A bind tells the title (this plan has pad_turn off: so does it then).
+    assert_eq!((s.allocs, s.dirty, s.told), (3, 1, 1));
 
     // A controller is used: the pass is due at once, and every mapping is
     // on the title's list again (the pad's buttons drive the actions). The
@@ -49,14 +49,14 @@ fn a_controllers_turn_puts_the_titles_lists_back_and_the_keys_take_theirs_again(
     b.pass(&mut s, &p, table(), 1, none);
     assert_eq!(lists(&s, &maps), title);
     assert_eq!(b.notes(), [Note::Turn { pad: true, n: 3 }]);
-    assert_eq!((s.allocs, s.dirty, s.told), (3, 2, 1));
+    assert_eq!((s.allocs, s.dirty, s.told), (3, 2, 2));
     // Its turn lasts: nothing is bound, and native input stays live.
     b.set_pad_turn(true);
     assert!(!b.due(2));
     b.pass(&mut s, &p, table(), 1 + PASS_MS, none);
     assert_eq!(lists(&s, &maps), title);
     assert!(b.notes().is_empty() && b.live());
-    assert_eq!((s.allocs, s.dirty, s.told), (3, 2, 1));
+    assert_eq!((s.allocs, s.dirty, s.told), (3, 2, 2));
 
     // Keys and mouse again: each mapping on the list of ours it had, none made.
     b.set_pad_turn(false);
@@ -64,7 +64,7 @@ fn a_controllers_turn_puts_the_titles_lists_back_and_the_keys_take_theirs_again(
     b.pass(&mut s, &p, table(), 2 + PASS_MS, none);
     assert_eq!(lists(&s, &maps), ours);
     assert_eq!(b.notes(), [Note::Turn { pad: false, n: 3 }]);
-    assert_eq!((s.allocs, s.dirty, s.told), (3, 3, 2));
+    assert_eq!((s.allocs, s.dirty, s.told), (3, 3, 3));
     assert_eq!(s.entries(maps[1]), [[0x20, NONE, 0x22], [0x20, NONE, 0x33]]);
 }
 
@@ -124,6 +124,36 @@ fn a_mapping_the_title_changed_meanwhile_is_not_swapped() {
         b.notes(),
         [Note::NoMapping(1), Note::Bound { fresh: 0, again: 2 }]
     );
+}
+
+#[test]
+fn a_mapping_bound_again_has_one_entry_and_its_stale_one_is_never_applied() {
+    let p = keys();
+    let mut s = Synth::new();
+    let (maps, [pad_a, _]) = scheme(&mut s);
+    let mut b = Binder::new();
+    b.pass(&mut s, &p, table(), 0, none);
+    let first = s.get64(maps[0] + 0x10);
+    // The title gives JUMP's first mapping a new list: the pass binds it
+    // again, and the mapping's entry is the new one only.
+    let other = s.list(&[[0x3008, NONE, 0x44]]);
+    s.put64(maps[0] + 0x10, other);
+    b.pass(&mut s, &p, table(), PASS_MS, none);
+    let again = s.get64(maps[0] + 0x10);
+    assert!(again != other && again != first);
+    assert_eq!(b.lent.iter().filter(|e| e.map == maps[0]).count(), 1);
+    assert_eq!(b.lent.len(), 3);
+    // A controller's turn puts the title's new list back, not the old one.
+    b.set_pad_turn(true);
+    b.pass(&mut s, &p, table(), 2 * PASS_MS, none);
+    assert_eq!(s.get64(maps[0] + 0x10), other);
+    // The old list is on it again (an address reused): the keys' turn does
+    // not put the list of ours made from it back (the stale entry is gone).
+    s.put64(maps[0] + 0x10, pad_a);
+    b.set_pad_turn(false);
+    b.pass(&mut s, &p, table(), 3 * PASS_MS, none);
+    b.pass(&mut s, &p, table(), 4 * PASS_MS, none);
+    assert!(s.get64(maps[0] + 0x10) != first);
 }
 
 #[test]

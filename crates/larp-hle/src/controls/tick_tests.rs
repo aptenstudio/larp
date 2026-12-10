@@ -643,6 +643,12 @@ fn stand_in_keys_hand_over_one_by_one_and_all_once_native_input_is_live() {
     assert_eq!(taken(&mut t, &mut title), 0x7F);
     title.play.own_pad = true;
     assert_eq!(taken(&mut t, &mut title), 0x7F);
+    // The binding gave up (the title's lists are its own again): a `key:`
+    // alias would press a key nothing reads, so Backspace is B again.
+    t.set_native(Some(3), false);
+    t.set_gave_up(true);
+    title.play.own_pad = false;
+    assert_eq!(taken(&mut t, &mut title), 0);
 }
 
 const WEAPONS: &str = "

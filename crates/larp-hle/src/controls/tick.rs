@@ -176,9 +176,12 @@ pub struct Tick {
     drive_n: usize,
     notes: [Note; 8],
     notes_n: usize,
-    /// The attached keyboard's id (key events go to it), and whether native input is live.
+    /// The attached keyboard's id (key events go to it), whether native
+    /// input is live, and whether the pass gave up (the title's lists are
+    /// its own: a `key:` target presses a key nothing reads).
     kb: Option<u8>,
     native_live: bool,
+    gave_up: bool,
     /// Key events: keys down in the title's queue, and `tap:` key targets running.
     virt_down: KeySet,
     key_taps: [(u16, u64, u64); 32],
@@ -238,6 +241,7 @@ impl Tick {
             notes_n: 0,
             kb: None,
             native_live: false,
+            gave_up: false,
             virt_down: KeySet::default(),
             key_taps: [(0, 0, 0); 32],
             key_taps_n: 0,
@@ -266,6 +270,12 @@ impl Tick {
     pub fn set_native(&mut self, keyboard: Option<u8>, live: bool) {
         self.kb = keyboard;
         self.native_live = live;
+    }
+
+    /// The native binding gave up: a binding made only of `key:` targets
+    /// leaves its stand-in key to the pad again.
+    pub fn set_gave_up(&mut self, gave_up: bool) {
+        self.gave_up = gave_up;
     }
 
     /// The last step's pad, and the stand-in keys it took.
@@ -670,14 +680,15 @@ impl Tick {
 
         // Stand-in keys: taken once native input is live, and before that
         // while the sections bind the key (an empty binding too; one made
-        // only of `key:` targets once the title's keyboard is attached), so
-        // no key presses the pad and does something else.
+        // only of `key:` targets once the title's keyboard is attached and
+        // the binding has not given up), so no key presses the pad and does
+        // something else.
         self.taken = 0;
         for (i, &k) in STAND_IN_KEYS.iter().enumerate() {
             let uses = cfg.find(&chain, u16::from(k)).is_some_and(|(sec, b)| {
                 let t = cfg.targets(sec, b);
                 let only_keys = !t.is_empty() && t.iter().all(|t| matches!(t.what, What::Key(_)));
-                !only_keys || self.kb.is_some()
+                !only_keys || (self.kb.is_some() && !self.gave_up)
             });
             if self.native_live || uses {
                 self.taken |= 1 << i;

@@ -148,6 +148,7 @@ fn on_frame() {
     }
     step.tick
         .set_native(step.binder.keyboard(), step.binder.live());
+    step.tick.set_gave_up(step.binder.gave_up());
     prompts::publish_binder(step.binder.live(), step.binder.gave_up());
     let sample = sampling::take();
     inject::publish(step.tick.step(&step.cfg, &sample, now, &mut step.title));

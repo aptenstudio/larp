@@ -57,13 +57,15 @@
 //! has the same need when it changes mappings itself, and meets it with a
 //! byte it sets in its control update (`mappings_changed`), on which the
 //! prompt manager files every prompt again (0x97C340 -> 0x56E1B90). So
-//! with `pad_turn` a pass that wrote a list asks for that byte
+//! every pass that wrote a list (a hand-over, a bind, a hidden mapping
+//! caught in play; with `pad_turn = off` too) asks for that byte
 //! ([`Mapper::sources_changed`]); it is set from a hook on the control
 //! update's own call, after the update's clear of it, where the title
 //! sets it. A prompt freed between the write and that update (the next
 //! one the title runs; how the two are ordered in its frame was not read)
 //! is still filed wrongly; no crash has been seen in play since the
-//! title is told, but that window is why `pad_turn = off` remains. `slow`
+//! title is told, but that window is why `pad_turn = off` (no hand-over)
+//! remains. `slow`
 //! hands one mapping over a pass and names each (the step holds the next
 //! pass until the log has the earlier ones, so the last named before a
 //! crash is the last written or the one before it), and
@@ -439,11 +441,8 @@ impl Binder {
         }
         if changed {
             m.mark_dirty();
-            // Off: as before (lists are written at start-up and when the
-            // title rebuilds, not in the middle of play).
-            if plan.pad_turn != PadTurn::Off {
-                m.sources_changed();
-            }
+            // With pad_turn off too: hidden mappings are bound in play.
+            m.sources_changed();
         }
         if fresh + again > 0 {
             self.note(Note::Bound { fresh, again });
@@ -677,6 +676,14 @@ impl Binder {
         }
         if let Err(at) = self.ours.binary_search(&list) {
             self.ours.insert(at, list);
+        }
+        // A mapping bound again (the title gave it a new list, or it is a
+        // new mapping at a freed one's address): its older entry is stale.
+        if let Some(i) = self.lent.iter().position(|e| e.map == map) {
+            self.lent.remove(i);
+            if i < self.turn_at {
+                self.turn_at -= 1;
+            }
         }
         if self.lent.len() < OURS_MAX {
             self.lent.push(Lent {

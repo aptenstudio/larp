@@ -175,6 +175,94 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
+/// MFG Unlocker's settings file, beside `larp.exe`. Its `[Overlay]`
+/// `ToggleKey` is the Windows virtual-key code that opens the unlocker's menu.
+const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
+/// The unlocker's own default menu key is Backspace (8), which larp presses
+/// for pad B (`larp_core::pad::fallback_key`), so the menu opened whenever a
+/// keyboard player backed out of a menu or reloaded. larp sets End instead
+/// while the file has no key of its own; a key picked in the unlocker's menu
+/// ("Change key") is kept.
+const MFG_MENU_KEY: u32 = 0x23;
+
+/// `text` with `ToggleKey` = [`MFG_MENU_KEY`] under `[Overlay]`, or `None`
+/// when that section already names a key.
+fn with_mfg_menu_key(text: &str) -> Option<String> {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let entry = format!("ToggleKey={MFG_MENU_KEY}");
+    let lines: Vec<&str> = text.lines().collect();
+    let section = |line: &str| {
+        let line = line.trim();
+        (line.starts_with('[') && line.ends_with(']')).then(|| line[1..line.len() - 1].trim().to_owned())
+    };
+    let header = lines.iter().position(|l| section(l).is_some_and(|s| s.eq_ignore_ascii_case("Overlay")));
+    let Some(header) = header else {
+        let mut out = text.to_owned();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&format!("[Overlay]{eol}{entry}{eol}"));
+        return Some(out);
+    };
+    let has_key = lines[header + 1..]
+        .iter()
+        .take_while(|l| section(l).is_none())
+        .filter_map(|l| l.split_once('='))
+        .any(|(k, _)| k.trim().eq_ignore_ascii_case("ToggleKey"));
+    if has_key {
+        return None;
+    }
+    let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+    out.insert(header + 1, entry);
+    let mut joined = out.join(eol);
+    joined.push_str(eol);
+    Some(joined)
+}
+
+/// The menu key's name for the log, from `ToggleKey` in `text`.
+fn mfg_menu_key_name(text: &str) -> String {
+    let code = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("ToggleKey"))
+        .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+        .unwrap_or(8);
+    match code {
+        0x08 => "Backspace".to_owned(),
+        0x13 => "Pause".to_owned(),
+        0x21 => "Page Up".to_owned(),
+        0x22 => "Page Down".to_owned(),
+        0x23 => "End".to_owned(),
+        0x24 => "Home".to_owned(),
+        0x2D => "Insert".to_owned(),
+        0x91 => "Scroll Lock".to_owned(),
+        0x70..=0x87 => format!("F{}", code - 0x6F),
+        other => format!("key 0x{other:02X}"),
+    }
+}
+
+/// Gives MFG Unlocker [`MFG_MENU_KEY`] as its menu key unless its settings
+/// file beside `larp.exe` names one, and returns the key's name for the log.
+fn seed_mfg_menu_key() -> String {
+    let Some(ini) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(MFG_UI_INI))) else {
+        return mfg_menu_key_name("");
+    };
+    let text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let Some(seeded) = with_mfg_menu_key(&text) else {
+        return mfg_menu_key_name(&text);
+    };
+    match std::fs::write(&ini, &seeded) {
+        Ok(()) => {
+            tracing::info!(path = %ini.display(), "MFG Unlocker: menu key set to End (Backspace is pad B in larp)");
+            mfg_menu_key_name(&seeded)
+        }
+        Err(e) => {
+            tracing::warn!(path = %ini.display(), error = %e, "MFG Unlocker: could not set its menu key; Backspace opens it");
+            mfg_menu_key_name(&text)
+        }
+    }
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]).
@@ -201,6 +289,8 @@ pub fn load_mfg() {
     if let Some(missing) = choice.warn {
         tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
     }
+    // Only with an unlocker DLL to load: no settings file is written otherwise.
+    let menu_key = if has_proxy { seed_mfg_menu_key() } else { String::new() };
     let already_loaded_beside = beside_proxy.as_ref().is_some_and(|proxy| {
         dll.as_ref().is_none_or(|d| {
             d.to_string_lossy()
@@ -222,9 +312,10 @@ pub fn load_mfg() {
         }
         tracing::info!(
             path = %proxy.display(),
-            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
+            %menu_key,
+            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (menu_key opens its menu)"
         );
-        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        eprintln!("MFG Unlocker active ({}). {menu_key} opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
         return;
     }
@@ -248,8 +339,8 @@ pub fn load_mfg() {
                     "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
                 );
             }
-            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            tracing::info!(path = %dll.display(), %menu_key, "MFG Unlocker loaded (menu_key opens its menu)");
+            eprintln!("MFG Unlocker loaded ({}). {menu_key} opens its menu.", dll.display());
             warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
@@ -778,5 +869,39 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(test)]
+mod mfg_menu_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_without_a_key_gets_end_under_its_overlay_section() {
+        let text = "[Overlay]\r\nFirstLaunchMenuShown=1\r\nLayoutScale=1.333333\r\n";
+        assert_eq!(
+            with_mfg_menu_key(text).as_deref(),
+            Some("[Overlay]\r\nToggleKey=35\r\nFirstLaunchMenuShown=1\r\nLayoutScale=1.333333\r\n")
+        );
+        assert_eq!(with_mfg_menu_key("").as_deref(), Some("[Overlay]\nToggleKey=35\n"));
+        assert_eq!(with_mfg_menu_key("[Other]\na=1").as_deref(), Some("[Other]\na=1\n[Overlay]\nToggleKey=35\n"));
+    }
+
+    #[test]
+    fn a_key_the_player_picked_is_kept() {
+        for text in ["[Overlay]\nToggleKey=8\n", "[overlay]\nLayoutScale=1\n toggleKey = 145\n"] {
+            assert_eq!(with_mfg_menu_key(text), None, "{text:?}");
+        }
+        // A ToggleKey of another section is not the menu key.
+        assert!(with_mfg_menu_key("[Overlay]\nLayoutScale=1\n[Other]\nToggleKey=8\n").is_some());
+    }
+
+    #[test]
+    fn the_log_names_the_key() {
+        assert_eq!(mfg_menu_key_name(""), "Backspace");
+        assert_eq!(mfg_menu_key_name("[Overlay]\nToggleKey=35"), "End");
+        assert_eq!(mfg_menu_key_name("[Overlay]\nToggleKey=145"), "Scroll Lock");
+        assert_eq!(mfg_menu_key_name("[Overlay]\nToggleKey=123"), "F12");
+        assert_eq!(mfg_menu_key_name("[Overlay]\nToggleKey=65"), "key 0x41");
     }
 }

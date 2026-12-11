@@ -39,8 +39,9 @@ fn fixed_keys_draw_what_they_drew_before_native_keys() {
     assert_eq!((caps.len(), fnv(&caps)), KEY_CAPS_BEFORE);
 }
 
-/// Measured with `key_caps` on `main` before this change (unchanged inputs).
-const KEY_CAPS_BEFORE: (usize, u64) = (8859, 0x615E_94FA_2CC7_D295);
+/// Measured with `key_caps` on `main` before this change (unchanged inputs;
+/// `main` at cdbdb3b8, with its split multi-key caps).
+const KEY_CAPS_BEFORE: (usize, u64) = (9947, 0x880F_0368_042D_4694);
 
 #[test]
 fn native_keys_label_the_caps_and_a_control_without_one_keeps_its_picture() {
@@ -160,4 +161,47 @@ fn a_new_layout_changes_the_layouts_number_and_the_same_one_does_not() {
     // A drawing is kept under the keys' and the layout's numbers together.
     let keys = Keys::Native(5, Vec::new());
     assert_ne!(super::Generation::of(&keys, &us), super::Generation::of(&keys, &french));
+}
+
+#[test]
+fn native_mouse_buttons_and_key_groups_get_the_split_and_mouse_pictures() {
+    use super::mouse_icons::MouseButton;
+    use super::{MultiLayout, SlotInput};
+    let us = &larp_core::keyboard::Printed::US;
+    let keys = Keys::Native(
+        3,
+        vec![
+            (C::RightTrigger, Cap::Key(0x01)),
+            (C::LeftTrigger, Cap::Key(0x02)),
+            (C::LeftStickUp, Cap::Key(b'W')),
+            (C::LeftStickLeft, Cap::Key(b'A')),
+            (C::LeftStickDown, Cap::Key(b'S')),
+            (C::LeftStickRight, Cap::Key(b'D')),
+            (C::Up, Cap::WheelUp),
+            (C::Down, Cap::WheelDown),
+        ],
+    );
+    let source = keys.source();
+    // A trigger on a mouse button draws the mouse, as bound keys do.
+    assert_eq!(source.mouse_button(&[C::RightTrigger], us), Some(MouseButton::Left));
+    assert_eq!(source.mouse_button(&[C::Up], us), None);
+    // The stick's four keys are four caps, not one "WASD" label.
+    assert_eq!(
+        source.multi_layout(controls(17).unwrap(), us),
+        Some(MultiLayout::FourWay {
+            up: SlotInput::Key("W"),
+            left: SlotInput::Key("A"),
+            down: SlotInput::Key("S"),
+            right: SlotInput::Key("D"),
+        })
+    );
+    // The wheel's notches stay text caps in a split icon.
+    assert_eq!(
+        source.multi_layout(&[C::Up, C::Down], us),
+        Some(MultiLayout::Vertical2([SlotInput::Key("MW\u{2191}"), SlotInput::Key("MW\u{2193}")]))
+    );
+    // Only bound keys leave a direction empty on purpose: no mouse-move picture.
+    assert_eq!(source.mouse_move(&[C::RightStickUp]), None);
+    let movie = icon_movie(&known_icons());
+    assert!(key_caps_with(&movie, &glyph, &keys, us).is_ok());
 }

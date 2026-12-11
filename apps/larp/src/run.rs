@@ -933,7 +933,7 @@ mod prompt_style_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn prompts_follow_the_last_device_under_the_default_native_controls_too() {
+    fn prompts_follow_the_last_device_under_the_native_controls_too() {
         for mode in [ControlsMode::Native, ControlsMode::Auto] {
             assert!(follows_last_input(PromptsAsked::Auto, mode), "{mode:?}");
             assert!(!follows_last_input(PromptsAsked::Xbox, mode), "{mode:?}");
@@ -1063,7 +1063,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
-            "auto" => Some("auto"),
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
             "native" => Some("native"),

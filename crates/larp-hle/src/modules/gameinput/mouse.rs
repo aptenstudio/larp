@@ -44,18 +44,19 @@ pub enum ControlsMode {
     /// `native`: keys and mouse drive the title's own actions
     /// (`crate::controls`), with no stand-in pad; mouse capture and the
     /// mouse camera as in `mnk`. Where the native controls cannot install
-    /// (another build), it is `mnk`. The default.
+    /// (another build), it is `mnk`. Opt-in: `auto` is the default.
     Native,
 }
 
 /// The mode a `LARP_CONTROLS` value names (any case, spaces around ignored);
-/// unset, blank or not a mode: `native`, the default.
+/// unset, blank or not a mode: `auto`, the default.
 pub fn parse_controls_mode(v: &str) -> ControlsMode {
     match v.trim().to_ascii_lowercase().as_str() {
         "auto" => ControlsMode::Auto,
         "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
         "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-        _ => ControlsMode::Native,
+        "native" => ControlsMode::Native,
+        _ => ControlsMode::Auto,
     }
 }
 
@@ -5853,7 +5854,7 @@ mod tests {
         assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
         assert!(!mouse_captured());
         // Only `auto` hides the stationary pointer, so only it puts it back;
-        // `native` (the default) has its own menu cursor.
+        // `native` has its own menu cursor.
         let mut released = vec![MockOsOp::Unclip, MockOsOp::ShowCursor];
         if controls_mode() == ControlsMode::Auto {
             released.push(MockOsOp::RestoreSettingsCursor(target));
@@ -6674,7 +6675,7 @@ mod tests {
     }
 
     #[test]
-    fn native_is_the_default_controls_mode_and_the_others_parse_as_before() {
+    fn native_is_an_opt_in_controls_mode_and_the_others_parse_as_before() {
         assert_eq!(parse_controls_mode(" Native "), ControlsMode::Native);
         assert_eq!(parse_controls_mode(" AUTO "), ControlsMode::Auto);
         // Asked for but not in, it is `mnk`; no other mode changes.
@@ -6687,9 +6688,9 @@ mod tests {
         assert_eq!(parse_controls_mode("mnk"), ControlsMode::Mnk);
         assert_eq!(parse_controls_mode("KBM"), ControlsMode::Mnk);
         assert_eq!(parse_controls_mode("gamepad"), ControlsMode::Pad);
-        // Unset, blank or a typo: the default.
-        assert_eq!(parse_controls_mode(""), ControlsMode::Native);
-        assert_eq!(parse_controls_mode("direct"), ControlsMode::Native);
+        // Unset, blank or a typo: the default, `auto`.
+        assert_eq!(parse_controls_mode(""), ControlsMode::Auto);
+        assert_eq!(parse_controls_mode("direct"), ControlsMode::Auto);
     }
 
     #[cfg(windows)]
